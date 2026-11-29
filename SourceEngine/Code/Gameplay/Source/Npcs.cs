@@ -31,7 +31,9 @@ public static class Npcs
 				|| e.Name?.Contains( "_MELEE_HIT", StringComparison.Ordinal ) == true
 				|| e.Name?.StartsWith( "AE_HUNTER_MELEE_ATTACK_", StringComparison.Ordinal ) == true
 				|| e.Name is "AE_VORTIGAUNT_ZAP_SHOOT" or "AE_VORTIGAUNT_CLAW_LEFT" or "AE_VORTIGAUNT_CLAW_RIGHT" or "AE_VORTIGAUNT_KICK"
-				or "AE_ZOMBIE_POISON_SPIT" or "AE_ANTLION_WORKER_SPIT" or "AE_HUNTER_MELEE_HIT" )
+				or "AE_ZOMBIE_POISON_SPIT" or "AE_ANTLION_WORKER_SPIT" or "AE_HUNTER_MELEE_HIT"
+				// Left 4 Dead 2's infected
+				or "AE_ATTACK_HIT" )
 			.Select( e => (Time: Math.Clamp( e.Cycle, 0, 1 ) * animation.Duration, Event: e.Name) ).DistinctBy( cue => cue.Time ).OrderBy( cue => cue.Time ).ToArray();
 		return impacts is { Length: > 0 } ? impacts : [(fallback, null)];
 	}

@@ -39,7 +39,8 @@ internal sealed partial class PhyFile
 	private int rangeStart;
 	private int rangeEnd;
 
-	public PhyFile( Stream stream, string sourceName, int expectedChecksum )
+	/// <summary>Reads a PHY file, checking it was compiled with the model of <paramref name="expectedChecksum"/>; null skips that check.</summary>
+	public PhyFile( Stream stream, string sourceName, int? expectedChecksum )
 	{
 		ArgumentNullException.ThrowIfNull( stream );
 		SourceName = sourceName;
@@ -65,7 +66,7 @@ internal sealed partial class PhyFile
 		if ( Int( 4 ) != 0 )
 			throw new NotSupportedException( $"{SourceName}: unsupported PHY file ID {Int( 4 )}." );
 		Checksum = Int( 12 );
-		if ( Checksum != expectedChecksum )
+		if ( expectedChecksum is { } expected && Checksum != expected )
 			throw Error( $"checksum {Checksum:X8} does not match MDL {expectedChecksum:X8}." );
 		var count = Int( 8 );
 		if ( count < 0 || count > ushort.MaxValue || count > (data.Length - headerSize) / 52 )

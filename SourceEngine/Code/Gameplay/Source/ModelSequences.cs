@@ -34,6 +34,15 @@ public sealed class ModelSequences
 	/// <summary>The highest weighted full-body sequence with a clip for an activity; additive gesture layers are skipped.</summary>
 	public string FindActivity( string activity, string fallback = null ) => Find( _activities, activity, delta: false ) ?? fallback;
 
+	/// <summary>
+	/// Like <see cref="FindActivity"/>, then a delta sequence for the activity when no full-body one has it, for a player that layers
+	/// deltas over a base clip (see <see cref="AnimationPlayer.DeltaBase"/>). Layer twins (<c>*_LAYER</c> activities) are never chosen.
+	/// </summary>
+	public string FindLayeredActivity( string activity, string fallback = null ) =>
+		Find( _activities, activity, delta: false ) ?? Find( _deltas, activity, delta: true ) ?? fallback;
+
+	readonly Dictionary<string, string> _deltas = new( StringComparer.OrdinalIgnoreCase );
+
 	/// <summary>The additive delta sequence with a clip for an ACT_GESTURE_* activity.</summary>
 	public string FindGesture( string activity ) => Find( _gestures, activity, delta: true );
 

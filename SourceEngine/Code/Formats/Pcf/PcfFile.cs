@@ -47,9 +47,17 @@ internal sealed class PcfFile
 			return reader.ReadBytes( count );
 		}
 		// Some shipped particle files (Counter-Strike: Source fire_medium_01) were saved with the generic dmx format name.
-		if ( Text().Trim() is not ("<!-- dmx encoding binary 2 format pcf 1 -->" or "<!-- dmx encoding binary 2 format dmx 1 -->") )
-			throw new NotSupportedException( "Only binary DMX version 2 particle files are currently supported." );
-		var symbols = new string[reader.ReadUInt16()];
+		// Binary version 3 reads as version 2. Version 4 (Left 4 Dead 2) counts the string table in 32 bits and keeps element names
+		// and string values in it, referenced by 16-bit indices like the attribute names.
+		var encoding = Text().Trim();
+		var version = encoding switch
+		{
+			"<!-- dmx encoding binary 2 format pcf 1 -->" or "<!-- dmx encoding binary 2 format dmx 1 -->" => 2,
+			"<!-- dmx encoding binary 3 format pcf 2 -->" or "<!-- dmx encoding binary 3 format dmx 1 -->" => 3,
+			"<!-- dmx encoding binary 4 format pcf 2 -->" or "<!-- dmx encoding binary 4 format dmx 1 -->" => 4,
+			_ => throw new NotSupportedException( "Only binary DMX version 2 to 4 particle files are currently supported." )
+		};
+		var symbols = new string[version >= 4 ? Count( 1000000 ) : reader.ReadUInt16()];
 		for ( var i = 0; i < symbols.Length; i++ ) symbols[i] = Text();
 		string Symbol()
 		{
@@ -59,7 +67,8 @@ internal sealed class PcfFile
 		var elements = new Element[Count( 100000 )];
 		for ( var i = 0; i < elements.Length; i++ )
 		{
-			elements[i] = new Element( Symbol(), Text() );
+			var type = Symbol();
+			elements[i] = new Element( type, version >= 4 ? Symbol() : Text() );
 			Bytes( 16 ); // Persistent element identifier; references below use table indices.
 		}
 		object Value( int type )
@@ -82,7 +91,7 @@ internal sealed class PcfFile
 					var number = reader.ReadSingle();
 					return float.IsFinite( number ) ? number : throw new InvalidDataException( "Non-finite DMX number." );
 				case 4: return reader.ReadByte() != 0;
-				case 5: return Text();
+				case 5: return version >= 4 ? Symbol() : Text();
 				case 6: return Bytes( Count() );
 				case 7: return Bytes( 16 );
 				case 8: return Bytes( 4 );

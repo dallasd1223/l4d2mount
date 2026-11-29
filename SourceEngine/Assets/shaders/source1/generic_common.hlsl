@@ -8,6 +8,9 @@
 #ifndef S_SOURCE_WORLD_TWO_TEXTURE
 	#define S_SOURCE_WORLD_TWO_TEXTURE 0
 #endif
+#ifndef S_SOURCE_INFECTED
+	#define S_SOURCE_INFECTED 0
+#endif
 #define S_UV2 1
 StaticCombo( S_RENDER_BACKFACES, F_RENDER_BACKFACES, Sys( ALL ) );
 #include "common/shared.hlsl"

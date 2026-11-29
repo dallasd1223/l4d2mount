@@ -11,6 +11,8 @@ sealed class WeaponSetup
 	public Model ViewModel { get; private set; }
 	public string FlashType;
 	public float FlashScale = 1;
+	/// <summary>The game's script names the flash (Left 4 Dead's particle flashes), over the one the model's events name.</summary>
+	public bool ScriptedFlash;
 	public float NpcDamageScale = 1;
 	public ShellEjection Brass;
 	public string WeaponType;
@@ -240,6 +242,7 @@ sealed class WeaponSetup
 				bullet.PumpDuration = Duration( clips.Pump );
 			}
 		}
+		( mount as SourceGameMount )?.ApplyWeaponTiming( weapon, this );
 		// Warm each weapon's mounted dependencies once, keyed by path only so no
 		// model or task is rooted past scene teardown.
 		if ( Warmed.Add( model.ResourcePath + "|" + worldModel ) ) await WarmResources( weapon, model, Data );

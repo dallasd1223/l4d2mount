@@ -118,7 +118,7 @@ public sealed class ViewModel : BaseWeaponModel
 		_effectAnchors.Clear();
 		_muzzleFlashes.Clear();
 		_configuredModel = model;
-		_weapon = GetComponentInParent<BaseCombatWeapon>();
+		_weapon ??= GetComponentInParent<BaseCombatWeapon>();
 		_attachmentsResolved = false;
 		// Flashes, tracers and shells are rebuilt from HL2's code; see WeaponEffects.
 		MuzzleEffect = null;
@@ -128,8 +128,9 @@ public sealed class ViewModel : BaseWeaponModel
 		_sourceMount = Sandbox.Mounting.Directory.Get( _mount ) as SourceGameMount;
 		var sequences = ModelSequences.Of( model ).All;
 		var clips = model.AnimationClips();
+		var layered = _sourceMount?.LayersViewModelDeltas == true;
 		SourceModelSequenceData[] Activities( string activity ) =>
-			sequences.Where( s => !s.Delta && s.Activity == activity && clips.ContainsKey( s.Name ) ).ToArray();
+			sequences.Where( s => (layered || !s.Delta) && s.Activity == activity && clips.ContainsKey( s.Name ) ).ToArray();
 		_hitSwings = _weapon is MeleeWeapon ? Activities( "ACT_VM_HITCENTER" ) : [];
 		_missSwings = _weapon is MeleeWeapon ? Activities( "ACT_VM_MISSCENTER" ) : [];
 		_flashType = WeaponEffects.FlashType( sequences );
@@ -154,6 +155,12 @@ public sealed class ViewModel : BaseWeaponModel
 		_choices = [.. Choices( _plainClips ), .. _silencedClips is null ? [] : Choices( _silencedClips ),
 			.. _deployedClips is null ? [] : Choices( _deployedClips ), (_deployClip, false), (_undeployClip, false), (_deployedFire, false),
 			.. _hitSwings.Concat( _missSwings ).Concat( _primaryAttacks ).Concat( _burstAttacks ).Concat( _silencedAttacks ).Select( s => (s.Name, false) )];
+		// A game that layers its viewmodels can be asked for any of their activities, such as Left 4 Dead's melee swings.
+		_byActivity = layered
+			? sequences.Where( s => s.Activity.StartsWith( "ACT_VM_", StringComparison.OrdinalIgnoreCase ) && !s.Activity.EndsWith( "_LAYER", StringComparison.OrdinalIgnoreCase )
+				&& clips.ContainsKey( s.Name ) ).GroupBy( s => s.Activity, StringComparer.OrdinalIgnoreCase ).ToDictionary( g => g.Key, g => g.ToArray(), StringComparer.OrdinalIgnoreCase )
+			: [];
+		_choices = [.. _choices, .. _byActivity.Values.SelectMany( x => x ).Select( s => (s.Name, s.Looping) )];
 		if ( _weapon is ProjectileWeapon { Kind: Projectile.Kinds.Rocket } )
 			_choices = [.. _choices, (_clips.LoweredIdle, true), (_clips.Lower, false), (_clips.Raise, false)];
 		_muzzleEventClips.Clear();
@@ -163,13 +170,72 @@ public sealed class ViewModel : BaseWeaponModel
 		_animation?.Dispose();
 		_animation = new();
 		_animation.EventFired += OnSequenceEvent;
+		if ( layered )
+		{
+			_animation.DeltaBase = _plainClips.Idle;
+			_animation.LayerTwins = LayerTwins( ModelSequences.Of( model ) );
+		}
 		Renderer.RenderOptions.Overlay = true;
+		_arms?.GameObject.Destroy();
+		_arms = null;
+		_armsModel = null;
 		UpdateHands();
+	}
+
+	/// <summary>
+	/// Left 4 Dead's absolute viewmodel clips (fire, reload) each have a <c>*_layer</c> delta twin that carries the clip's sounds
+	/// and brass, such as reload_layer or swing_e_w_layer_02.
+	/// </summary>
+	static Dictionary<string, string> LayerTwins( ModelSequences lookup )
+	{
+		var twins = new Dictionary<string, string>( StringComparer.OrdinalIgnoreCase );
+		foreach ( var sequence in lookup.All )
+		{
+			if ( sequence.Name.Contains( "_layer", StringComparison.OrdinalIgnoreCase ) ) continue;
+			var numbered = System.Text.RegularExpressions.Regex.Match( sequence.Name, @"^(.*)_(\d+)$" );
+			// By name: reload_layer, swing_e_w_layer_02, or sniper_shoot1's Sniper_shoot_layer; else by activity, as sniper_draw's
+			// ACT_VM_DEPLOY_SNIPER pairs with Sniper_deploy_layer's ACT_VM_DEPLOY_SNIPER_LAYER.
+			var twin = lookup.Get( sequence.Name + "_layer" )
+				?? (numbered.Success ? lookup.Get( $"{numbered.Groups[1].Value}_layer_{numbered.Groups[2].Value}" ) ?? lookup.Get( numbered.Groups[1].Value + "_layer" ) : null)
+				?? (System.Text.RegularExpressions.Regex.Match( sequence.Name, @"^(.*D)d+$" ) is { Success: true } digits ? lookup.Get( digits.Groups[1].Value + "_layer" ) : null)
+				?? (sequence.Activity is { Length: > 0 } activity
+					? lookup.All.FirstOrDefault( s => s.Delta && string.Equals( s.Activity, activity + "_LAYER", StringComparison.OrdinalIgnoreCase ) )
+					: null);
+			if ( twin is not null ) twins[sequence.Name] = twin.Name;
+		}
+		return twins;
+	}
+
+	SkinnedModelRenderer _arms;
+	string _armsModel;
+
+	/// <summary>
+	/// Left 4 Dead's viewmodels carry no arms: the survivor's own (the script's CharacterViewmodelAddon) are bone-merged onto
+	/// them, even when the game sets replacement hands: there are no gloves to fit those to.
+	/// </summary>
+	void UpdateArms()
+	{
+		var path = _sourceMount?.ViewModelArms( WeaponSetup.Of( _weapon )?.Data );
+		if ( path == _armsModel ) return;
+		_armsModel = path;
+		_arms?.GameObject.Destroy();
+		_arms = null;
+		if ( path is null ) return;
+		var arms = new GameObject( Renderer.GameObject, true, "Viewmodel arms" );
+		arms.NetworkMode = NetworkMode.Never;
+		arms.Flags |= GameObjectFlags.NotSaved | GameObjectFlags.NotNetworked;
+		_arms = arms.AddComponent<SkinnedModelRenderer>();
+		_arms.UseAnimGraph = false;
+		_arms.RenderType = ModelRenderer.ShadowRenderType.Off;
+		_arms.RenderOptions.Game = false;
+		_arms.RenderOptions.Overlay = Renderer.RenderOptions.Overlay;
+		_arms.BoneMergeTarget = Renderer;
+		_arms.Model = Model.Load( $"mount://{_mount}/{path}.vmdl" );
 	}
 
 	static (string Name, bool Loop)[] Choices( WeaponClips clips ) => [(clips.Idle, true), (clips.EmptyIdle, true), (clips.Draw, false), (clips.EmptyDraw, false), (clips.Fire, false),
 		(clips.SecondaryFire, false), (clips.DryFire, false), (clips.LastShot, false), (clips.LastShotLeft, false), (clips.Reload, false), (clips.EmptyReload, false), (clips.ReloadInsert, false),
-		(clips.ReloadEnd, false), (clips.Pump, false), (clips.ThrowWindup, false), (clips.LowWindup, false), (clips.Lob.Clip, false), (clips.SecondaryWindup, false),
+		(clips.ReloadEnd, false), (clips.Pump, false), (clips.Melee, false), (clips.ThrowWindup, false), (clips.LowWindup, false), (clips.Lob.Clip, false), (clips.SecondaryWindup, false),
 		(clips.AttachSilencer, false), (clips.DetachSilencer, false), .. clips.BeltIdle.Select( name => (name, true) ), .. clips.BeltFire.Select( name => (name, false) ), .. clips.Recoil.Select( name => (name, false) )];
 
 	/// <summary>Silenced weapons play their *_SILENCED clips.</summary>
@@ -200,7 +266,8 @@ public sealed class ViewModel : BaseWeaponModel
 		else if ( AnimEvents.IsMuzzleFlash( e.Id ) )
 			MuzzleFlash( EventAttachment( e.Options ) ?? AttachmentObject( (e.Id - AnimEvents.MuzzleFlash0) / 10 ), null );
 		else if ( _sourceMount?.ReadBrassEvent( e ) is { } brass )
-			EjectShell( brass, EventAttachment( brass.Attachment ) );
+			EjectShell( brass, EventAttachment( brass.Attachment )
+				?? (brass.Attachment is { } port && Renderer.Model.Attachments.All.Any( a => a.Name == port ) ? Renderer.GetAttachmentObject( port ) : null) );
 		// CL_EVENT_EJECTBRASS1 always uses attachment 2; its option is the shell type.
 		else if ( e.Id == AnimEvents.EjectBrass1 )
 			EjectShell( new( WeaponEffects.ShellModel( int.TryParse( e.Options, out var shell ) ? shell : 0 ), null ), AttachmentObject( 1 ) );
@@ -310,11 +377,11 @@ public sealed class ViewModel : BaseWeaponModel
 
 	void MuzzleFlash( GameObject attachment, string type )
 	{
-		var weapon = GetComponentInParent<BulletWeapon>();
+		var weapon = _weapon as BulletWeapon;
 		// Counter-Strike hides the viewmodel and its flash while scoped.
 		if ( !weapon.IsValid() || weapon.Silenced || GameObject.Tags.Has( "sniper_scoped" ) ) return;
 		attachment ??= _muzzle;
-		type ??= _flashType ?? weapon.Setup.FlashType;
+		type = weapon.Setup.ScriptedFlash ? weapon.Setup.FlashType : type ?? _flashType ?? weapon.Setup.FlashType;
 		if ( !attachment.IsValid() ) return;
 		attachment = EffectAnchor( attachment );
 		_muzzleFlashes.Add( (attachment, type, weapon.Setup.FlashScale) );
@@ -362,7 +429,7 @@ public sealed class ViewModel : BaseWeaponModel
 	void UpdateHands()
 	{
 		_configuredHands = ReplaceHands ? Hands : null;
-		if ( !ReplaceHands || string.IsNullOrWhiteSpace( HandsModel ) )
+		if ( !ReplaceHands || string.IsNullOrWhiteSpace( HandsModel ) || _sourceMount?.HasViewModelArms == true )
 		{
 			GetComponent<ViewModelHands>()?.Destroy();
 			return;
@@ -391,6 +458,11 @@ public sealed class ViewModel : BaseWeaponModel
 
 	protected override void OnUpdate()
 	{
+		if ( Orphaned )
+		{
+			GameObject.Destroy();
+			return;
+		}
 		if ( !Renderer.IsValid() || !Renderer.SceneModel.IsValid() ) return;
 		ConfigureSequences();
 		UpdateMirror();
@@ -400,6 +472,8 @@ public sealed class ViewModel : BaseWeaponModel
 		if ( !_animation.IsReady && !_animation.Ensure( Renderer, _choices, _pending ?? IdleClip ) ) return;
 		if ( ResetRecoilOnRelease && !Input.Down( "attack1" ) ) _burstShots = 0;
 		ResolveAttachments();
+		UpdateArms();
+		if ( _arms.IsValid() ) _arms.RenderOptions.Overlay = Renderer.RenderOptions.Overlay;
 		UpdateScopeVisibility();
 		if ( _pending is not null ) Play( _pending, restart: false );
 		else if ( _reloadFinish is not null && _animation.Finished )
@@ -581,6 +655,35 @@ public sealed class ViewModel : BaseWeaponModel
 
 	public void OnSqueeze() => Play( _clips?.SecondaryFire );
 
+	Dictionary<string, SourceModelSequenceData[]> _byActivity = [];
+
+	/// <summary>
+	/// Plays one of the viewmodel's sequences for an activity, picked by weight, at a rate that fits it into
+	/// <paramref name="duration"/> seconds when given. Returns whether it had one.
+	/// </summary>
+	public bool PlayActivity( string activity, float? duration = null )
+	{
+		if ( activity is null || !_byActivity.TryGetValue( activity, out var sequences ) || sequences.Length == 0 || _animation is null ) return false;
+		_reloading = false;
+		_reloadFinish = null;
+		_pumpAfterShot = false;
+		var clip = PickSequence( sequences );
+		var length = _animation.ClipDuration( clip );
+		_pending = clip;
+		if ( _animation.IsReady ) _animation.Play( clip, duration is > 0 && length > 0 ? length / duration.Value : 1, restart: true );
+		_pending = null;
+		return true;
+	}
+
+	/// <summary>A bash with the weapon in hand (ACT_VM_MELEE), interrupting a reload's clip as the shove does.</summary>
+	public void OnShove()
+	{
+		// A melee weapon's viewmodel has no ACT_VM_MELEE: it shoves with its secondary attack.
+		if ( (_clips?.Melee ?? _clips?.SecondaryFire) is not { } melee ) return;
+		_pumpAfterShot = false;
+		Play( melee );
+	}
+
 	public void OnThrow( string clip ) => Play( clip );
 
 	void BeginAttack()
@@ -706,7 +809,23 @@ public sealed class ViewModel : BaseWeaponModel
 	{
 		foreach ( var renderer in GetComponentsInChildren<ModelRenderer>() )
 			renderer.RenderType = ModelRenderer.ShadowRenderType.Off;
+		Detach();
 	}
+
+	/// <summary>
+	/// The viewmodel leaves the holder's hierarchy for the scene's root; it is placed in world space every frame anyway.
+	/// Under the holder it would count toward the holder's bounds, which NPC senses aim their line of sight at. Left 4 Dead's
+	/// viewmodels pose bones a body's height below the eyes, which put that aim under the floor, so NPCs never saw the player.
+	/// </summary>
+	void Detach()
+	{
+		_weapon ??= GetComponentInParent<BaseCombatWeapon>();
+		if ( _weapon.IsValid() && GameObject.Parent is { } parent && parent != Scene )
+			GameObject.SetParent( null, true );
+	}
+
+	/// <summary>Detached, the viewmodel goes with its weapon: when the weapon is gone or put away, so is the viewmodel.</summary>
+	bool Orphaned => _weapon is not null && (!_weapon.IsValid() || !_weapon.Active || _weapon.ViewModel != GameObject);
 
 	/// <summary>
 	/// Called by the weapon while the camera composes: an authored camera bone moves the real camera view, as in

@@ -60,6 +60,7 @@ internal sealed partial class SourceMaterialBuilder
 			"windowimposter" => CreateWindowImposter( resourceName ),
 			"shatteredglass" => CreateShatteredGlass( resourceName ),
 			"teeth" => CreateTeeth( parameters, resourceName ),
+			"infected" => CreateInfected( parameters, transforms, alpha, animation, resourceName ),
 			"refract" or "core" => CreateRefract( shaderName == "core", resourceName, screenOverlay: screenOverlay ),
 			"aftershock" => CreateRefract( false, resourceName, aftershock: true ),
 			"cloud" => CreateCloud( resourceName ),

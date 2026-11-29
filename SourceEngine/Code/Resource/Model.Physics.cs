@@ -15,8 +15,9 @@ internal sealed partial class SourceModelBuilder
 
 	private static PhysicsPlan PreparePhysics( PhyFile phy, MdlFile mdl, Transform[] boneTransforms, string[] boneNames )
 	{
-		if ( phy.Checksum != mdl.Checksum )
-			throw new InvalidDataException( $"{phy.SourceName}: PHY/MDL checksum mismatch." );
+		// The checksum is checked when the PHY is read. Left 4 Dead 2 ships some compiled with an earlier build of their model,
+		// or shared from an included animation model; those are accepted there only when every solid names one of this model's
+		// bones, and solids are bound by those names below.
 		if ( boneTransforms.Length != mdl.Bones.Length || boneNames.Length != mdl.Bones.Length )
 			throw new ArgumentException( "Physics bind arrays must match the MDL skeleton." );
 		var articulated = phy.Solids.Count > 1 || phy.Constraints.Count > 0;

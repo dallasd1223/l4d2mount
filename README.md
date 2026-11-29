@@ -23,6 +23,7 @@ See the full [Mount API docs](https://sbox.game/dev/doc/game-mounts/) to learn m
 | [Deathmatch Classic](https://store.steampowered.com/app/40) | `dmc` | GoldSrc | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | [Cry of Fear](https://store.steampowered.com/app/223710) | `cof` | GoldSrc | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ |
 | [DOOM + DOOM II](https://store.steampowered.com/app/2280) | `doom` | Doom | ✅ | ❌ | ❌ | ➖ | ✅ | ✅ | ✅ |
+| [Left 4 Dead 2](https://store.steampowered.com/app/550) | `l4d2` | Source | ❌ | ❌ | ❌ | ✅ | ✅ | ✅ | ⚠️ |
 | [Half-Life: Blue&nbsp;Shift](https://store.steampowered.com/app/130) | `bshift` | GoldSrc | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ |
 | [Half-Life: Opposing&nbsp;Force](https://store.steampowered.com/app/50) | `opfor` | GoldSrc | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ |
 | [Natural Selection 2](https://store.steampowered.com/app/4920) | `ns2` | Spark | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ |

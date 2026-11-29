@@ -88,6 +88,20 @@ public sealed class AnimationPlayer : IDisposable
 
 	public const string BoneLockLayer = "bone_locks";
 
+	/// <summary>
+	/// A looping clip that a played delta sequence is layered over, as Source plays an additive sequence on top of the pose
+	/// beneath it. Left 4 Dead's melee viewmodels author every swing as a delta over the idle. Without it a delta clip plays by itself.
+	/// </summary>
+	public string DeltaBase { get; set; }
+
+	/// <summary>
+	/// Sequences that play with a clip, keyed by that clip. Left 4 Dead splits each viewmodel action in two: the clip holds the
+	/// hands' grip, and its <c>*_layer</c> twin, a delta, carries the motion (the draw coming up, the recoil, the reload's
+	/// swing) and the sounds and brass. A delta twin is layered over the clip as it plays, and its events fire with the
+	/// clip's; an event the clip itself already carries at the same cycle fires once.
+	/// </summary>
+	public IReadOnlyDictionary<string, string> LayerTwins { get; set; } = new Dictionary<string, string>();
+
 	public void SetPoseParameter( string name, float value ) => Set( _poses, "pose:", name, value );
 	public void SetMoveYaw( Vector3 velocity, Rotation facing )
 	{
@@ -189,7 +203,7 @@ public sealed class AnimationPlayer : IDisposable
 
 		// Plain sequence players only differ by their ordered clips and looping flags.
 		_sharedGraph = targetSkeleton is null && retarget is null && !UseBlendGrids
-			&& Gestures.Count == 0 && OverlayLayers.Count == 0 && BoneLocks.Count == 0;
+			&& Gestures.Count == 0 && OverlayLayers.Count == 0 && BoneLocks.Count == 0 && string.IsNullOrEmpty( DeltaBase );
 		_splitSlots = available.Length * 2 > GraphBuilder.StateMachineBuilder.MaxStates;
 		Graph Build() => BuildGraph( available, targetSkeleton, retarget );
 		_graph = _sharedGraph ? _model.AnimationClips().GetPlaybackGraph( available, Build ) : Build();
@@ -320,6 +334,24 @@ public sealed class AnimationPlayer : IDisposable
 
 		GraphBuilder.Node BasePose( string name, bool loop )
 		{
+			// A clip with a delta twin plays as the twin over the base: the twin is the clip less the model's idle_raw, so over
+			// the idle it is the clip as authored, with the idle's own layers (look_poses) kept. The clip itself, often masked to
+			// the bones it alone moves, would only show part of the motion. A delta clip's twin is the same motion again, and a
+			// twin the clip already layers (the pistol's idle_layer) is in it.
+			if ( _sequences.Get( name ) is not { Delta: false } own || !LayerTwins.TryGetValue( name, out var twinName )
+				|| _sequences.Get( twinName ) is not { Delta: true } twin || !HasClip( twin.Name )
+				|| own.AdditiveLayers.Contains( twin.Name, StringComparer.OrdinalIgnoreCase )
+				|| string.IsNullOrEmpty( DeltaBase ) || string.Equals( DeltaBase, name, StringComparison.OrdinalIgnoreCase )
+				|| !HasClip( DeltaBase ) || _sequences.Get( DeltaBase ) is { Delta: true } )
+				return OwnPose( name, loop );
+			var over = builder.Layers( Playback( DeltaBase, true ) );
+			over.AddLayer( builder.Clip( ResolveClip( twin.Name ), new() { Looping = own.Looping, SampleRootMotion = false } ),
+				new() { BlendMode = GraphBuilder.LayerBlendMode.Additive, IgnoreEvents = true } );
+			return over;
+		}
+
+		GraphBuilder.Node OwnPose( string name, bool loop )
+		{
 			if ( staticBlends.TryGetValue( name, out var sequence ) )
 			{
 				var blend = builder.BlendSpace( poseParameters[sequence.BlendParameter], looping: false );
@@ -330,7 +362,19 @@ public sealed class AnimationPlayer : IDisposable
 			var metadata = _sequences.Get( name );
 			if ( UseBlendGrids && metadata is { Delta: false } && HasGrid( metadata ) )
 				return Grid( metadata );
-			return builder.Clip( ResolveClip( name ), new() { Looping = metadata?.Looping ?? loop, SampleRootMotion = false } );
+			var played = builder.Clip( ResolveClip( name ), new() { Looping = metadata?.Looping ?? loop, SampleRootMotion = false } );
+			// With a base to lay it over, a delta adds to the base, and a masked sequence (one whose weightlist covers only some
+			// bones, such as Left 4 Dead's AK-47 reload) replaces the base on the bones it covers. Played on its own, a masked
+			// clip leaves every other bone in the reference pose, which throws a viewmodel out of view.
+			var masked = metadata is { Delta: false, BoneMask: { Length: > 0 } };
+			if ( metadata is not ({ Delta: true } or { BoneMask.Length: > 0 }) || string.IsNullOrEmpty( DeltaBase ) || string.Equals( DeltaBase, name, StringComparison.OrdinalIgnoreCase )
+				|| !HasClip( DeltaBase ) || _sequences.Get( DeltaBase ) is { Delta: true } )
+				return played;
+			var over = builder.Layers( Playback( DeltaBase, true ) );
+			over.AddLayer( played, masked
+				? new() { BlendMode = GraphBuilder.LayerBlendMode.Overlay, BoneMask = builder.BoneMask( metadata.BoneMask ) }
+				: new() { BlendMode = GraphBuilder.LayerBlendMode.Additive } );
+			return over;
 		}
 
 		// Aiming is authored per sequence. Layer its grids before the state machine blends
@@ -601,7 +645,8 @@ public sealed class AnimationPlayer : IDisposable
 	}
 
 	internal bool PlaysSound( string clip, SoundEvent sound ) =>
-		_sequences?.Get( clip )?.Events.Any( evt => EventSound( evt ) == sound ) == true;
+		_sequences?.Get( clip )?.Events.Any( evt => EventSound( evt ) == sound ) == true
+		|| LayerTwins.TryGetValue( clip ?? "", out var companion ) && _sequences?.Get( companion )?.Events.Any( evt => EventSound( evt ) == sound ) == true;
 
 	void DispatchEvents()
 	{
@@ -612,8 +657,12 @@ public sealed class AnimationPlayer : IDisposable
 		var lastLoop = sequence.Looping ? (int)(end / Duration) : 0;
 		// A stalled tab must not release minutes of accumulated footsteps at once.
 		firstLoop = Math.Max( firstLoop, lastLoop - 1 );
+		var events = sequence.Events;
+		if ( LayerTwins.TryGetValue( sequence.Name, out var companion ) && _sequences.Get( companion ) is { Events.Length: > 0 } layer )
+			events = [.. events, .. layer.Events.Where( e => !sequence.Events.Any( own => own.Name == e.Name && own.Id == e.Id
+				&& own.Options == e.Options && MathF.Abs( own.Cycle - e.Cycle ) < 0.01f ) )];
 		for ( var loop = firstLoop; loop <= lastLoop; loop++ )
-			foreach ( var evt in sequence.Events )
+			foreach ( var evt in events )
 			{
 				var eventTime = (loop + evt.Cycle) * Duration;
 				if ( eventTime > _eventTime && eventTime <= end )

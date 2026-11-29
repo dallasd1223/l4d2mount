@@ -38,7 +38,7 @@ public sealed class WeaponWorldModel : BaseWeaponModel
 			return;
 		}
 		// World models rarely author their own flash; the viewmodel's AE_MUZZLEFLASH names the weapon's.
-		var type = _ownFlashType ?? weapon.Setup.FlashType ?? "SMG1";
+		var type = (weapon.Setup.ScriptedFlash ? null : _ownFlashType) ?? weapon.Setup.FlashType ?? "SMG1";
 		var mount = MountContent.Of( Renderer.Model );
 		if ( !weapon.Silenced ) WeaponEffects.MuzzleFlash( type, NextMuzzle(), false, mount, weapon.Setup.FlashScale );
 		if ( alternate && weapon.AlternateProjectile == Projectile.Kinds.ContactGrenade ) return;

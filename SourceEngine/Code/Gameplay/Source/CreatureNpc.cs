@@ -7,7 +7,7 @@ namespace Source1;
 
 /// <summary>A distinct creature behaviour, such as a leap or a charge, that <see cref="CreatureNpc"/> consults every frame.</summary>
 [Alias( "Source1.SourceCreatureBehaviour", "SourceCreatureBehaviour" )]
-public abstract class CreatureBehaviour : Component
+public abstract class CreatureBehaviour : Component, IKnockdownHandler, ILedgeHandler
 {
 	CreatureNpc _npc;
 	protected CreatureNpc Npc => _npc.IsValid() ? _npc : _npc = GetComponent<CreatureNpc>();
@@ -30,8 +30,8 @@ public abstract class CreatureBehaviour : Component
 	/// <summary>Clips the behaviour may play; the creature's graph is built with them.</summary>
 	public abstract IEnumerable<(string Name, bool Loop)> AnimationChoices { get; }
 
-	/// <summary>The clip the behaviour shows now, or null to leave the creature's own animation.</summary>
-	public virtual string Animation => null;
+	/// <summary>The clip the behaviour shows now, or null to leave the creature's own animation; by default its <see cref="Performance"/>.</summary>
+	public virtual string Animation => Performance;
 
 	/// <summary>Host think; true while the behaviour owns the creature.</summary>
 	public virtual bool Think( GameObject target ) => false;
@@ -64,7 +64,377 @@ public abstract class CreatureBehaviour : Component
 		sequences.FindGesture( activity ) ?? sequences.All.FirstOrDefault( s => !s.Delta && s.BoneMask is not null
 			&& string.Equals( s.Activity, activity, StringComparison.OrdinalIgnoreCase ) && model.AnimationClips().ContainsKey( s.Name ) )?.Name;
 
+	/// <summary>Host: one of the creature's strikes landed on its target, or missed it.</summary>
+	public virtual void OnStrike( GameObject target, bool hit ) { }
+
+	/// <summary>Host: the creature heard something at <paramref name="point"/> and is going to look, such as a gunshot.</summary>
+	public virtual void OnHeard( Vector3 point, GameObject source ) { }
+
+	/// <summary>Host, as the creature dies: what to leave behind instead of its plain ragdoll, or null for the ragdoll.</summary>
+	public virtual GameObject CreateCorpse() => null;
+
 	protected float Duration( string clip, float fallback ) => ConfiguredModel?.AnimationClips().TryGetValue( clip ?? "", out var animation ) == true ? animation.Duration : fallback;
+
+	/// <summary>
+	/// The one-shot sequence that has taken over the body, or null: getting up, starting at a threat, stumbling from a shove,
+	/// a climb, a jump down, a landing. It holds off everything else until it has played, and it shows over the creature's
+	/// own animation.
+	/// </summary>
+	[Sync( SyncFlags.FromHost )] public string Performance { get; private set; }
+
+	/// <summary>How a performance moves the body.</summary>
+	protected enum PerformMotion
+	{
+		/// <summary>Along the sequence's own ground motion, on the floor.</summary>
+		Root,
+		/// <summary>Along the sequence's motion bent to end at a given point, through the air if need be: a climb onto a ledge.</summary>
+		Warp,
+		/// <summary>Not at all: something else moves the body, such as a fall.</summary>
+		None
+	}
+
+	/// <summary>Degrees a second a performance that faces a point turns the body.</summary>
+	const float TurnRate = 180;
+
+	TimeUntil _performed;
+	Transform _performStart;
+	float _performTime;
+	float _performLength;
+	PerformMotion _motion;
+	Vector3 _warpEnd;
+	(float Cycle, Vector3 Root)? _via;
+	Vector3? _faceToward;
+	Action _onPerformed;
+	// Navigation is set aside while a sequence moves the body.
+	Sandbox.Npcs.Layers.MovementLayer _walker;
+	SequenceMover _mover;
+
+	/// <summary>
+	/// Host: a one-shot sequence takes over the body, from where it stands, for its length or <paramref name="duration"/>.
+	/// A <see cref="PerformMotion.Warp"/> faces the body toward <paramref name="to"/> and ends it there. <paramref name="then"/>
+	/// runs when the performance ends, whether it played out or was cut short. A warp may also pass <paramref name="via"/>: where
+	/// the body must be at one moment of the sequence, in its starting frame (x ahead), such as a climb whose hands must be on
+	/// the lip as they plant; the path bends through it and on to <paramref name="to"/>. A sequence played on the spot may
+	/// <paramref name="face"/> a point, the body turning toward it as it plays: an infected looking toward a noise.
+	/// </summary>
+	protected void Perform( string clip, PerformMotion motion = PerformMotion.Root, Vector3 to = default, float? duration = null, Action then = null,
+		(float Cycle, Vector3 Root)? via = null, Vector3? face = null )
+	{
+		if ( clip is null || Npc is not { } npc )
+			return;
+		// A performance cut short by another still finishes what it started.
+		var previous = _onPerformed;
+		_onPerformed = null;
+		previous?.Invoke();
+
+		Performance = clip;
+		_performLength = duration ?? Duration( clip, 1 );
+		_performed = _performLength;
+		_motion = motion;
+		_warpEnd = to;
+		_via = via;
+		_faceToward = motion == PerformMotion.Warp ? null : face;
+		_onPerformed = then;
+		var facing = motion == PerformMotion.Warp && (to - WorldPosition).WithZ( 0 ) is { LengthSquared: > 1 } across
+			? Rotation.LookAt( across ) : WorldRotation;
+		_performStart = new Transform( WorldPosition, facing );
+		WorldRotation = facing;
+		_performTime = 0;
+		if ( npc.Movement != _mover )
+		{
+			npc.Movement?.Stop();
+			_walker = npc.Movement;
+		}
+		_mover ??= AddComponent<SequenceMover>( false );
+		_mover.Flags |= ComponentFlags.NotSaved | ComponentFlags.NotNetworked;
+		npc.SetMovement( _mover );
+	}
+
+	/// <summary>Host, from <see cref="Think"/>: carries a performance on. True while it holds the creature.</summary>
+	protected bool UpdatePerformance()
+	{
+		if ( Performance is null )
+			return false;
+		if ( !_performed )
+		{
+			FollowPerformance();
+			return true;
+		}
+		EndPerformance();
+		// What came after (a fall after a leap) may have started another.
+		return Performance is not null;
+	}
+
+	/// <summary>Host: the body travels and turns as the performed sequence does, from where it started.</summary>
+	void FollowPerformance()
+	{
+		_performTime += Time.Delta;
+		if ( _motion == PerformMotion.None )
+			return;
+		var length = Duration( Performance, 0 );
+		if ( ConfiguredModel is null || length <= 0 || ModelSequences.Of( ConfiguredModel ).Get( Performance ) is not { } sequence )
+			return;
+
+		var (travelled, yaw) = SequenceMotion.Travelled( sequence, _performTime / length );
+		if ( _motion == PerformMotion.Warp )
+		{
+			// The sequence's own path, corrected along the way so it finishes on the target: a 60-unit climb onto a 54-unit
+			// ledge rises 54. The correction is spread over what plays of it, all of it or the part before a cut.
+			var cycle = _performTime / length;
+			var last = Math.Clamp( _performLength / length, 0.001f, 1 );
+			var authored = SequenceMotion.Travelled( sequence, last ).Position;
+			var wanted = _performStart.Rotation.Inverse * (_warpEnd - _performStart.Position);
+			Vector3 correction;
+			if ( _via is { } via && via.Cycle > 0 && via.Cycle < last )
+			{
+				// Onto the contact by its moment, then from there on to the end.
+				var atVia = via.Root - SequenceMotion.Travelled( sequence, via.Cycle ).Position;
+				correction = cycle <= via.Cycle ? atVia * (cycle / via.Cycle)
+					: Vector3.Lerp( atVia, wanted - authored, Math.Clamp( (cycle - via.Cycle) / (last - via.Cycle), 0, 1 ) );
+			}
+			else correction = (wanted - authored) * Math.Clamp( cycle / last, 0, 1 );
+			WorldPosition = _performStart.Position + _performStart.Rotation * (travelled + correction);
+			WorldRotation = _performStart.Rotation * Rotation.FromYaw( yaw );
+			return;
+		}
+		// Turning toward what it faces, about where it stands, at a steady pace.
+		if ( _faceToward is { } face && (face - WorldPosition).WithZ( 0 ) is { LengthSquared: > 1 } toward )
+		{
+			var wanted = Rotation.LookAt( toward ) * Rotation.FromYaw( -yaw );
+			var turned = Rotation.Lerp( _performStart.Rotation, wanted, Math.Clamp( TurnRate * Time.Delta / Math.Max( _performStart.Rotation.Distance( wanted ), 0.01f ), 0, 1 ) );
+			var pivot = _performStart.Position + _performStart.Rotation * travelled;
+			_performStart = new Transform( pivot - turned * travelled, turned );
+		}
+		// Carried off a ledge, the body stays where the floor ran out: see Knockdown, which takes it from there.
+		WorldPosition = SequenceMotion.Step( GameObject, WorldPosition, _performStart.Position + _performStart.Rotation * travelled, out _ );
+		WorldRotation = _performStart.Rotation * Rotation.FromYaw( yaw );
+	}
+
+	/// <summary>Host: the performance is over, or cut short; the creature is back on its own legs.</summary>
+	protected void EndPerformance()
+	{
+		if ( Performance is null )
+			return;
+		if ( _motion == PerformMotion.Warp )
+		{
+			WorldPosition = _warpEnd;
+			GetComponent<NavMeshAgent>()?.SetAgentPosition( _warpEnd );
+		}
+		Performance = null;
+		_motion = PerformMotion.Root;
+		if ( _walker.IsValid() && Npc is { } npc )
+			npc.SetMovement( _walker );
+		_walker = null;
+		var then = _onPerformed;
+		_onPerformed = null;
+		then?.Invoke();
+	}
+
+	/// <summary>
+	/// Whether the body may fall when the floor goes from under it. A climb or a jump through the air says no while it plays;
+	/// a behaviour that leaves the ground on purpose otherwise (a leap) says no while it does.
+	/// </summary>
+	public virtual bool AllowsFall => Performance is null || _motion != PerformMotion.Warp;
+
+	/// <summary>The sequences to get up with after a fall, lying face up or face down; none leaves the creature where it lands.</summary>
+	public virtual IEnumerable<string> GetUpClips( bool faceUp ) => [];
+
+	/// <summary>Host: the body has fallen and gone limp. Whatever it was doing stops.</summary>
+	public virtual void OnKnockedDown() => EndPerformance();
+
+	/// <summary>Host: the ragdoll a fall made, to dress as the creature (its skin, its colours).</summary>
+	public virtual void OnRagdolled( GameObject ragdoll, SkinnedModelRenderer renderer ) { }
+
+	/// <summary>Host: up again, from where the ragdoll lies; plays the get-up.</summary>
+	public virtual void OnGettingUp( string clip ) => Perform( clip );
+
+	/// <summary>Host: falling, on its feet; plays the fall while the drop carries the body.</summary>
+	public virtual void OnDropping()
+	{
+		EndPerformance();
+		Perform( FallClip, PerformMotion.None, duration: 30 );
+	}
+
+	/// <summary>Host: down on its feet again after a drop; a hard landing from higher up.</summary>
+	public virtual void OnLanded( bool hard )
+	{
+		EndPerformance();
+		Perform( LandingClip( hard ) );
+	}
+
+	bool IKnockdownHandler.AllowsFall => AllowsFall;
+	IEnumerable<string> IKnockdownHandler.GetUpClips( bool faceUp ) => GetUpClips( faceUp );
+	void IKnockdownHandler.OnKnockedDown() => OnKnockedDown();
+	void IKnockdownHandler.OnRagdolled( GameObject ragdoll, SkinnedModelRenderer renderer ) => OnRagdolled( ragdoll, renderer );
+	void IKnockdownHandler.OnGettingUp( string clip ) => OnGettingUp( clip );
+	void IKnockdownHandler.OnDropping() => OnDropping();
+	void IKnockdownHandler.OnLanded( bool hard ) => OnLanded( hard );
+
+	/// <summary>The sequence to climb a ledge this high with, or null when it can't.</summary>
+	public virtual string ClimbClip( float height ) => null;
+
+	/// <summary>The sequence to jump down a drop this deep with, or null when it doesn't jump down.</summary>
+	public virtual string JumpDownClip( float drop ) => null;
+
+	/// <summary>The sequence to jump across a gap with, or null.</summary>
+	public virtual string JumpAcrossClip => null;
+
+	/// <summary>The sequence played falling through the air on its feet, and the one played landing.</summary>
+	public virtual string FallClip => null;
+	public virtual string LandingClip( bool hard ) => null;
+
+	/// <summary>Sequences the climbs, jumps, falls and landings use, for the creature's graph.</summary>
+	public virtual IEnumerable<string> TraversalClips => [];
+
+	/// <summary>A drop this deep or less is jumped down in one sequence; deeper, the creature leaps off and falls.</summary>
+	public virtual float JumpDownDepth => 72;
+
+	/// <summary>
+	/// Host: cross a navmesh link the way the creature's clips allow, as Left 4 Dead's infected do. A ledge is climbed with
+	/// the climb for its height. A drop within <see cref="JumpDownDepth"/> is jumped down in one sequence. A deeper one is
+	/// leapt off, then fallen and landed on its feet, or fallen limp past the knockdown's ragdoll depth. A gap is jumped.
+	/// Each sequence is bent to finish on the link's far end. False leaves the link to the navigation.
+	/// </summary>
+	public virtual bool TraverseLink( LedgeLink link )
+	{
+		var height = link.End.z - link.Start.z;
+		var across = (link.End - link.Start).WithZ( 0 );
+		var heading = across.LengthSquared > 1 ? across.Normal : WorldRotation.Forward;
+		if ( link.Kind == LedgeLink.Kinds.Drop || height < -SequenceMotion.StepHeight )
+		{
+			var drop = -height;
+			if ( JumpDownClip( drop ) is not { } leap )
+				return false;
+			if ( drop <= JumpDownDepth )
+			{
+				Perform( leap, PerformMotion.Warp, link.End );
+				return true;
+			}
+			// Off the edge: the start of the jump down carries it out past the lip, a body's width beyond where the floor ends,
+			// then it falls.
+			var reach = MathF.Max( across.Length, 32 );
+			var lip = (SequenceMotion.Edge( GameObject, WorldPosition, heading, reach ) ?? WorldPosition + heading * reach) + heading * 16;
+			var knockdown = GetComponent<Knockdown>();
+			Perform( leap, PerformMotion.Warp, lip, duration: 0.35f, then: () => knockdown?.Drop( heading * 120 + Vector3.Up * 60 ) );
+			return true;
+		}
+		if ( link.Kind is LedgeLink.Kinds.Climb or LedgeLink.Kinds.Ladder || height > SequenceMotion.StepHeight )
+		{
+			if ( ClimbClip( height ) is not { } climb )
+				return false;
+			Climb( climb, link, heading );
+			return true;
+		}
+		if ( JumpAcrossClip is not { } jump )
+			return false;
+		Perform( jump, PerformMotion.Warp, link.End );
+		return true;
+	}
+
+	bool ILedgeHandler.TraverseLink( LedgeLink link ) => TraverseLink( link );
+
+	/// <summary>How far past the wall's face a climbing hand plants on the ledge.</summary>
+	const float LipOverlap = 4;
+
+	/// <summary>A climb starting further than this from where it was made to start runs up to there first.</summary>
+	const float MaxClimbSlide = 12;
+
+	/// <summary>The sequence a creature runs up to a ledge with before it climbs, or null to climb from where it is.</summary>
+	public virtual string ApproachClip => null;
+
+	/// <summary>How fast it runs up to a ledge.</summary>
+	public virtual float ApproachSpeed => 200;
+
+	/// <summary>
+	/// Host: climbs a ledge so the hands plant on its lip. The wall is found straight ahead and its top from above. The climb's
+	/// read track (see <see cref="PoseSampler"/>) says when its hands reach the height the sequence was made for, and where
+	/// they are then. The body is brought to where those hands rest on this ledge's lip at that moment, then carried up and
+	/// over as the sequence goes, onto the floor on top. Without a wall or a read track it climbs straight onto the link's end.
+	/// </summary>
+	protected void Climb( string clip, LedgeLink link, Vector3 heading, bool approached = false )
+	{
+		var start = WorldPosition;
+		var height = link.End.z - start.z;
+		var sequence = ConfiguredModel is null ? null : ModelSequences.Of( ConfiguredModel ).Get( clip );
+		var reach = MathF.Max( (link.End - start).WithZ( 0 ).Length + 32, 64 );
+		var probe = Math.Clamp( height * 0.5f, SequenceMotion.StepHeight + 2, MathF.Max( height - 4, SequenceMotion.StepHeight + 2 ) );
+		var wall = Scene.Trace.Ray( start + Vector3.Up * probe, start + Vector3.Up * probe + heading * reach )
+			.IgnoreGameObjectHierarchy( GameObject ).WithoutTags( "trigger", "player", "npc", "ragdoll", "debris" ).Run();
+		if ( sequence is null || !wall.Hit || Grab( clip, sequence ) is not { } grab )
+		{
+			Perform( clip, PerformMotion.Warp, link.End );
+			return;
+		}
+
+		// The lip: the top of the wall just past its face.
+		var over = wall.HitPosition.WithZ( start.z ) + heading * LipOverlap;
+		var top = Scene.Trace.Ray( over + Vector3.Up * (height + 32), over + Vector3.Up * SequenceMotion.StepHeight )
+			.IgnoreGameObjectHierarchy( GameObject ).WithoutTags( "trigger", "player", "npc", "ragdoll", "debris" ).Run();
+		var ledge = (top.Hit ? top.EndPosition.z : link.End.z) - start.z;
+		var face = (wall.HitPosition - start).WithZ( 0 ).Length;
+
+		// At the grab, the hand rests just over the lip.
+		var root = new Vector3( face + LipOverlap - grab.Hand.x, 0, ledge - grab.Hand.z );
+		var facing = Rotation.LookAt( heading );
+
+		// A link can begin well short of the wall. The climb was made to start a set distance out: run up to there first,
+		// rather than drag the body through the air to the lip.
+		var runUp = root.x - SequenceMotion.Travelled( sequence, grab.Cycle ).Position.x;
+		if ( !approached && runUp > MaxClimbSlide && ApproachClip is { } approach )
+		{
+			var spot = SequenceMotion.Floor( GameObject, start + heading * runUp, SequenceMotion.StepHeight ) ?? start + heading * runUp;
+			Perform( approach, PerformMotion.Warp, spot, duration: runUp / ApproachSpeed, then: () => Climb( clip, link, heading, approached: true ) );
+			return;
+		}
+
+		// From there the sequence carries the body up and over as it was made to, onto the floor on top.
+		var after = SequenceMotion.Travelled( sequence, 1 ).Position - SequenceMotion.Travelled( sequence, grab.Cycle ).Position;
+		var end = start + facing * (root + after);
+		// On a narrow top the authored finish can run past the far side: then it finishes on the link's own end.
+		end = SequenceMotion.Floor( GameObject, end.WithZ( start.z + ledge ), 32 ) is { } floor && MathF.Abs( floor.z - (start.z + ledge) ) < SequenceMotion.StepHeight
+			? floor : link.End;
+		Perform( clip, PerformMotion.Warp, end, via: (grab.Cycle, root) );
+	}
+
+	/// <summary>
+	/// When in a climb a hand rests on the ledge it was made for, and where that hand is then, in the body's frame. A planted
+	/// hand stays put, near the climb's height, while the body rises past it: the stretch of moments around the hand's
+	/// stillest one, while it stays near the lip and nearly still. The moment taken is two thirds of the way through that
+	/// stretch, clear of the blend into the climb at its start. Null when the model has no such clip or no hand comes near.
+	/// </summary>
+	(float Cycle, Vector3 Hand)? Grab( string clip, SourceModelSequenceData sequence )
+	{
+		if ( PoseSampler.Track( ConfiguredModel, clip ) is not { Length: > 2 } track )
+			return null;
+		var made = SequenceMotion.Travelled( sequence, 1 ).Position.z;
+		Vector3 World( int frame, bool left ) => SequenceMotion.Travelled( sequence, track[frame].Cycle ).Position
+			+ (left ? track[frame].LeftHand : track[frame].RightHand);
+		float Speed( int frame, bool left ) => World( frame + 1, left ).Distance( World( frame - 1, left ) )
+			/ MathF.Max( track[frame + 1].Cycle - track[frame - 1].Cycle, 0.001f );
+		bool Near( int frame, bool left ) => MathF.Abs( World( frame, left ).z - made ) <= 8;
+
+		// The stillest moment either hand spends near the lip.
+		var (still, hand, slowest) = (-1, true, float.MaxValue);
+		for ( var i = 1; i < track.Length - 1; i++ )
+		{
+			if ( track[i].Cycle is < 0.03f or > 0.85f )
+				continue;
+			foreach ( var left in new[] { true, false } )
+				if ( Near( i, left ) && Speed( i, left ) < slowest )
+					(still, hand, slowest) = (i, left, Speed( i, left ));
+		}
+		if ( still < 0 )
+			return null;
+
+		// The stretch it stays there for, nearly as still.
+		bool Planted( int frame ) => frame > 0 && frame < track.Length - 1 && Near( frame, hand ) && Speed( frame, hand ) <= slowest * 2 + 20;
+		var first = still;
+		var last = still;
+		while ( Planted( first - 1 ) ) first--;
+		while ( Planted( last + 1 ) ) last++;
+		var chosen = first + (int)MathF.Round( (last - first) * 2 / 3f );
+		return (track[chosen].Cycle, hand ? track[chosen].LeftHand : track[chosen].RightHand);
+	}
 
 	[Rpc.Broadcast( NetFlags.HostOnly )]
 	protected void PlaySound( string name )
@@ -91,6 +461,7 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 
 	const string FlinchLayer = "flinch";
 	const string GestureLayer = "gesture";
+	const string AttackLayer = "attack";
 
 	[Property] public string Idle { get; set; } = "idle";
 	[Property] public string Move { get; set; } = "walk";
@@ -113,6 +484,12 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 	[Property] public float AttackInterval { get; set; } = 1.2f;
 	[Property] public float AttackDelay { get; set; } = 0.3f;
 	[Property] public float AttackHeight { get; set; } = 32;
+
+	/// <summary>
+	/// The share of its pace a creature keeps while it swings an upper-body attack (one whose sequence has a bone mask) on the move.
+	/// Full-body attacks always stop it.
+	/// </summary>
+	[Property] public float AttackMovementScale { get; set; } = 1;
 
 	/// <summary>A shooter with a melee attack that holds its distance while it can shoot, as npc_hunter does, instead of closing in between shots.</summary>
 	[Property] public bool StandOff { get; set; }
@@ -137,9 +514,11 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 	(string, bool)[] _choices = [];
 	ModelSequences _sequences;
 	HashSet<string> _attackActivities = [];
+	HashSet<string> _maskedAttacks = new( StringComparer.OrdinalIgnoreCase );
 	AnimationPlayer _animation = new() { UseBlendGrids = true };
 	LinkAnimation _link;
 	CreatureBehaviour[] _behaviours = [];
+	Knockdown _knockdown;
 	Hl2.Manhack _manhack;
 	Hl2.NpcProjectileAttack _projectile;
 	protected NpcRangedEffects RangedEffects { get; private set; }
@@ -162,6 +541,7 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 	bool _attackHolds;
 	Vector3 _lastPosition;
 	float _measuredSpeed;
+	Vector3 _moveVelocity;
 	GameObject _target;
 	TimeUntil _nextIdleLine = 10;
 	GameObject _scaredOf;
@@ -214,6 +594,7 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 		base.OnStart();
 		_body = GetComponent<Rigidbody>( true );
 		_behaviours = GetComponents<CreatureBehaviour>().ToArray();
+		_knockdown = GetComponent<Knockdown>();
 		_manhack = GetComponent<Hl2.Manhack>();
 		_projectile = GetComponent<Hl2.NpcProjectileAttack>();
 		RangedEffects = GetComponent<NpcRangedEffects>();
@@ -271,6 +652,58 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 		ListenForBugbait( point, radius * radius, Time.NowDouble + Hl2.BugbaitCall.Duration );
 	}
 
+	/// <summary>
+	/// A hostile's gunfire this close is heard (0 hears none): with nothing in sight, the creature runs to where it came from.
+	/// </summary>
+	[Property, Group( "Hearing" )] public float HearGunfireRange { get; set; }
+
+	/// <summary>
+	/// A hostile player running this close (faster than <see cref="QuietSpeed"/>) is heard and gone after as if seen, as Left 4
+	/// Dead's infected hear a survivor running near; 0 hears none.
+	/// </summary>
+	[Property, Group( "Hearing" )] public float HearRunnerRange { get; set; }
+
+	/// <summary>
+	/// Losing sight or sound of its target, the creature runs on to where it was last seen or heard, rather than give up on
+	/// the spot, as Left 4 Dead's infected do.
+	/// </summary>
+	[Property, Group( "Hearing" )] public bool PursuesLastKnown { get; set; }
+
+	/// <summary>A player moving slower than this makes no noise a creature hears: a walk.</summary>
+	[Property, Group( "Hearing" )] public float QuietSpeed { get; set; } = 150;
+
+	/// <summary>
+	/// Host: something drew the creature to <paramref name="point"/>, such as a shot or a cry from its own kind. With nothing
+	/// in sight it runs there; its behaviours hear of it first (<see cref="CreatureBehaviour.OnHeard"/>).
+	/// </summary>
+	public void Investigate( Vector3 point, GameObject source = null )
+	{
+		if ( !Networking.IsHost || Health < 1 || Passive )
+			return;
+		_command = point;
+		_sinceCommand = 0;
+		foreach ( var behaviour in _behaviours )
+			behaviour.OnHeard( point, source );
+	}
+
+	/// <summary>Host: a hostile's gunshot the creature can hear, from its senses' latest disturbance, or null.</summary>
+	Vector3? HeardGunfire()
+	{
+		if ( HearGunfireRange <= 0 || Senses?.Disturbance is not { } noise || noise.Kind != Sandbox.Npcs.StimulusKinds.Gunshot )
+			return null;
+		if ( noise.Source.IsValid() && (noise.Source == GameObject || GetDisposition( noise.Source ) != Disposition.Hostile) )
+			return null;
+		return noise.Position.Distance( WorldPosition ) <= HearGunfireRange ? noise.Position : null;
+	}
+
+	Vector3? _lastHeard;
+
+	/// <summary>The nearest hostile player running within earshot, or null.</summary>
+	GameObject HeardRunner() => Scene.GetAllComponents<PlayerController>()
+		.Where( x => x.IsValid() && x.Velocity.WithZ( 0 ).Length > QuietSpeed && x.WorldPosition.Distance( WorldPosition ) <= HearRunnerRange
+			&& IsLiveTarget( x.GameObject ) && GetDisposition( x.GameObject ) == Disposition.Hostile )
+		.OrderBy( x => x.WorldPosition.DistanceSquared( WorldPosition ) ).FirstOrDefault()?.GameObject;
+
 	internal void ListenForBugbait( Vector3 point, float radiusSquared, double expiration )
 	{
 		if ( !Networking.IsHost || !RespondsToBugbait || Health < 1 || expiration <= _lastBugbaitExpiration
@@ -306,21 +739,46 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 		foreach ( var behaviour in _behaviours )
 			behaviour.Configure( model );
 
+		// A model without ACT_RUN, such as Left 4 Dead's infected, may still have a run that a behaviour knows.
+		if ( _run == _walk && Translate( "ACT_RUN", null ) is { } run && model.AnimationClips().ContainsKey( run ) )
+			_run = run;
+
+		// Attacks authored with a bone mask, such as Left 4 Dead's upper-body swings, play over whatever the legs are doing
+		// rather than as the whole pose: played alone, the rest of the body would hold the reference pose.
+		_maskedAttacks.Clear();
+		foreach ( var name in new[] { _melee, _ranged }.Concat( _meleeChoices )
+			.Concat( _behaviours.SelectMany( x => x.AnimationChoices ).Select( x => x.Name ) ) )
+		{
+			if ( name is not null && _sequences.Get( name ) is { Delta: false, BoneMask: not null } sequence
+				&& sequence.Activity?.Contains( "ATTACK", StringComparison.OrdinalIgnoreCase ) == true )
+				_maskedAttacks.Add( name );
+		}
+
 		// Behaviour gestures: additive ones on the gesture slot, bone-masked ones on their own layer
 		var gestures = _behaviours.SelectMany( x => x.GestureChoices ).Where( x => x is not null ).Distinct().ToArray();
 		_animation.Gestures = gestures.Where( x => _sequences.Get( x ) is { Delta: true } ).ToArray();
 		_animation.OverlayLayers = new Dictionary<string, IReadOnlyList<string>>
 		{
 			[FlinchLayer] = _flinches,
-			[GestureLayer] = gestures.Where( x => _sequences.Get( x ) is { Delta: false } ).ToArray()
+			[GestureLayer] = gestures.Where( x => _sequences.Get( x ) is { Delta: false } ).ToArray(),
+			[AttackLayer] = _maskedAttacks.ToArray()
 		};
 
 		_link = new LinkAnimation( _sequences );
-		_choices = [(_idle, true), (_walk, true), (_run, true), (_ranged, false), .. _meleeChoices.Select( x => (x, false) ), (_melee, false),
-			.. _behaviours.SelectMany( x => x.AnimationChoices ), .. _link.Choices];
+		(string, bool)[] choices = [(_idle, true), (_walk, true), (_run, true), (_ranged, false), .. _meleeChoices.Select( x => (x, false) ), (_melee, false),
+			.. _behaviours.SelectMany( x => x.AnimationChoices ),
+			.. _behaviours.SelectMany( x => x.GetUpClips( true ).Concat( x.GetUpClips( false ) ).Concat( x.TraversalClips ) ).Where( x => x is not null ).Distinct().Select( x => (x, false) ), .. _link.Choices];
+		_choices = choices.Where( x => !_maskedAttacks.Contains( x.Item1 ?? "" ) ).ToArray();
 	}
 
-	float GroundSpeed( string clip ) => _sequences?.Get( clip )?.GroundSpeed ?? 0;
+	/// <summary>A clip's ground speed at its normal rate; for a grid that starts from standing (Source's 9-way blend), its fastest cell's.</summary>
+	float GroundSpeed( string clip ) => _sequences?.Get( clip ) is { } sequence
+		? sequence.GroundSpeed > 0 || !ScalesStride( clip ) ? sequence.GroundSpeed : sequence.BlendGridSpeeds.Max()
+		: 0;
+
+	/// <summary>A 9-way grid holds a standing cell, so its pose carries the speed: move_x and move_y run from 0 at rest to 1 at full stride.</summary>
+	bool ScalesStride( string clip ) => _sequences?.Get( clip ) is { GroundSpeed: <= 0 } sequence
+		&& sequence.BlendGridSpeeds.Any( x => x < 1 ) && sequence.BlendGridSpeeds.Any( x => x > 1 );
 
 	string Translate( string activity, string clip )
 	{
@@ -365,6 +823,13 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 		if ( Networking.IsHost && !PhysicsCarrier.IsValid() )
 			HostThink();
 
+		// After the think, which may have started one: an upper-body attack layers over the legs instead of replacing them.
+		if ( AttackSerial != _observedAttack && _maskedAttacks.Contains( AttackClip ?? "" ) )
+		{
+			_observedAttack = AttackSerial;
+			_animation.PlayOverlay( AttackLayer, AttackClip, restart: true );
+		}
+
 		var speed = Aquatic ? Animation.MoveVelocity.Length : Locomotion == Locomotions.Ground ? MeasureSpeed() : MoveSpeed;
 		var moving = Aquatic ? speed > 2 : Locomotion == Locomotions.Flying || (!IsProxy && Movement?.IsMoving == true) || speed > 10;
 		string forced = null;
@@ -398,14 +863,25 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 			var runSpeed = GroundSpeed( run );
 			// Switch where both clips are equally far off in playback rate.
 			var running = run != walk && (walkSpeed > 1 && runSpeed > walkSpeed ? speed > MathF.Sqrt( walkSpeed * runSpeed ) : speed > MoveSpeed * 1.25f);
+			// A 9-way run fits its stride to any pace, such as a swing on the run at reduced speed; it runs once clearly past a walk.
+			if ( run != walk && ScalesStride( run ) )
+				running = speed > MathF.Max( walkSpeed, 10 ) * 1.5f;
 			if ( Aquatic ) running = speed > Movement.WalkSpeed;
 			var clip = !moving ? idle : running ? run : walk;
 			// Feet match the ground: rate is our speed over the clip's ground speed, or over the configured pace without one.
-			var ground = _animation.GroundSpeed( _sequences.Get( clip ) );
+			var stride = ScalesStride( clip );
+			var ground = stride ? GroundSpeed( clip ) : _animation.GroundSpeed( _sequences.Get( clip ) );
+			// Below full stride a 9-way grid slows by its pose, so only faster movement speeds the clip up.
 			var rate = clip == idle || Locomotion != Locomotions.Ground ? 1
-				: ground > 1 ? Math.Clamp( speed / ground, 0.3f, 2.5f )
+				: ground > 1 ? Math.Clamp( speed / ground, stride ? 1 : 0.3f, 2.5f )
 				: Math.Clamp( speed / (running ? MoveSpeed * 1.6f : MoveSpeed), 0.5f, 1.6f );
 			_animation.Play( clip, rate );
+
+			// Source's 9-way blend: move_x and move_y are the travel direction in the body's frame, scaled by speed over the grid's full stride.
+			var local = WorldRotation.Inverse * _moveVelocity;
+			var scale = moving && stride && speed > 10 && ground > 1 ? MathF.Min( 1, speed / ground ) / speed : 0;
+			_animation.SetPoseParameter( "move_x", local.x * scale );
+			_animation.SetPoseParameter( "move_y", local.y * scale );
 		}
 		LookWithHead();
 		_animation.Tick();
@@ -445,6 +921,7 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 		{
 			var velocity = Animation.MoveVelocity.WithZ( 0 );
 			_animation.SetMoveYaw( velocity, WorldRotation );
+			_moveVelocity = velocity;
 			return velocity.Length;
 		}
 
@@ -454,6 +931,7 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 		if ( Time.Delta > 0 && moved < 100 )
 		{
 			_animation.SetMoveYaw( travel / Time.Delta, WorldRotation );
+			_moveVelocity = Vector3.Lerp( _moveVelocity, travel / Time.Delta, Math.Clamp( Time.Delta * 10, 0, 1 ) );
 			_measuredSpeed = MathX.Lerp( _measuredSpeed, moved / Time.Delta, Math.Clamp( Time.Delta * 10, 0, 1 ) );
 		}
 		return _measuredSpeed;
@@ -477,6 +955,13 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 			return;
 		}
 
+		// A creature knocked down lies limp until it gets up; see Knockdown.
+		if ( _knockdown.IsValid() && _knockdown.IsDown )
+		{
+			_strikeTarget = null;
+			return;
+		}
+
 		if ( _command.HasValue && _sinceCommand >= CommandTimeout ) _command = null;
 		if ( Aquatic && !IsUnderwater( WorldPosition ) )
 		{
@@ -487,6 +972,23 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 
 		var canEngage = _melee is not null || HasRangedAttack || _behaviours.Length > 0 || _manhack.IsValid();
 		var target = !Passive && canEngage ? SelectCombatTarget() : null;
+		// Out of sight but within earshot: a hostile heard moving is gone after; a shot draws the creature to where it rang out.
+		var lost = _target.IsValid() && !target.IsValid() ? _target.WorldPosition : (Vector3?)null;
+		if ( !target.IsValid() && !Passive && canEngage && HearRunnerRange > 0 && HeardRunner() is { } heard )
+			target = heard;
+		if ( !target.IsValid() && !Passive && canEngage && HeardGunfire() is { } shot )
+		{
+			if ( _lastHeard is not { } last || last.Distance( shot ) > 64 || !_command.HasValue )
+				Investigate( shot );
+			_lastHeard = shot;
+		}
+		else if ( target.IsValid() )
+			_lastHeard = null;
+		else if ( PursuesLastKnown && !Passive && canEngage && lost is { } lastSeen )
+		{
+			_command = lastSeen;
+			_sinceCommand = 0;
+		}
 		if ( target.IsValid() && !_target.IsValid() )
 			NpcVoice.Say( this, Voice, VoiceLine.Alert, target );
 		_target = target;
@@ -529,15 +1031,18 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 
 		if ( Locomotion == Locomotions.Ground && !IsAirborne )
 		{
-			if ( Attacking || _strikeTarget.IsValid() )
+			// An upper-body swing is thrown on the move, at the creature's attack pace; a full-body attack holds it still.
+			var swingingOnTheRun = _strikeTarget.IsValid() && _maskedAttacks.Contains( AttackClip ?? "" );
+			if ( (Attacking || _strikeTarget.IsValid()) && !swingingOnTheRun )
 			{
 				if ( Movement?.MoveTarget is not null )
 					Movement.Stop();
 			}
 			else if ( _lastPath > 0.4f )
 			{
+				var pace = PaceFor( target.IsValid() || _command.HasValue || squadGoal.HasValue ) * (swingingOnTheRun ? AttackMovementScale : 1);
 				if ( distance > stop )
-					Movement?.MoveTo( goal, stop, PaceFor( target.IsValid() || _command.HasValue || squadGoal.HasValue ), target );
+					Movement?.MoveTo( goal, stop, pace, target );
 				else
 					Movement?.Stop();
 				_lastPath = 0;
@@ -566,7 +1071,48 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 		UpdateAttack( target, distance, meleeRange );
 	}
 
-	protected virtual GameObject SelectCombatTarget() => Senses?.FindBestTarget();
+	/// <summary>Host: with several hostiles in sight, the creature goes for the nearest, as Left 4 Dead's infected do, not its senses' pick.</summary>
+	[Property, Group( "Hearing" )] public bool TargetsNearest { get; set; }
+
+	/// <summary>
+	/// Unaware, a hostile this close is noticed the moment it is seen (z_acquire_near_range). Further off it must stay in sight
+	/// longer, up to <see cref="AcquireFarTime"/> at <see cref="AcquireFarRange"/>, before the creature notices it. A creature
+	/// already after someone, or going to a noise, notices at once. No delay when <see cref="AcquireFarTime"/> is 0.
+	/// </summary>
+	[Property, Group( "Sight" )] public float AcquireNearRange { get; set; }
+	/// <summary>Where noticing takes <see cref="AcquireFarTime"/>: z_acquire_far_range.</summary>
+	[Property, Group( "Sight" )] public float AcquireFarRange { get; set; }
+	/// <summary>Seconds a hostile must stay in sight at <see cref="AcquireFarRange"/> to be noticed: z_acquire_far_time.</summary>
+	[Property, Group( "Sight" )] public float AcquireFarTime { get; set; }
+
+	// How long each hostile in sight has stayed so, while the creature is unaware.
+	readonly Dictionary<GameObject, TimeSince> _inSight = new();
+
+	protected virtual GameObject SelectCombatTarget()
+	{
+		var seen = !TargetsNearest ? Senses?.FindBestTarget() is { } best ? [best] : Array.Empty<GameObject>()
+			: Senses?.VisibleHostiles.Where( x => x.IsValid() && IsLiveTarget( x ) ).OrderBy( x => x.WorldPosition.DistanceSquared( WorldPosition ) ).ToArray() ?? [];
+		if ( AcquireFarTime <= 0 || _target.IsValid() || _command.HasValue )
+		{
+			_inSight.Clear();
+			return seen.FirstOrDefault();
+		}
+
+		foreach ( var gone in _inSight.Keys.Where( x => !seen.Contains( x ) ).ToArray() )
+			_inSight.Remove( gone );
+		foreach ( var x in seen )
+		{
+			if ( !_inSight.TryGetValue( x, out var since ) )
+				_inSight[x] = since = 0;
+			var far = Math.Clamp( (x.WorldPosition.Distance( WorldPosition ) - AcquireNearRange) / Math.Max( AcquireFarRange - AcquireNearRange, 1 ), 0, 1 );
+			if ( since >= far * AcquireFarTime )
+			{
+				_inSight.Clear();
+				return x;
+			}
+		}
+		return null;
+	}
 
 	protected virtual void UpdateAttack( GameObject target, float distance, float meleeRange )
 	{
@@ -584,7 +1130,7 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 		// A real attack activity holds the creature for its length; a stand-in clip (stalker, strider) only for the interval.
 		var attackActivity = _attackActivities.Contains( clip ?? "" );
 		var duration = Renderer.Model.AnimationClips().TryGetValue( clip ?? "", out var animation ) ? animation.Duration : 0;
-		_attackHolds = attackActivity && duration > 0;
+		_attackHolds = attackActivity && duration > 0 && !_maskedAttacks.Contains( clip ?? "" );
 		_attackRecovery = _attackHolds ? duration : AttackInterval;
 		LastAttack = 0;
 		AttackClip = clip;
@@ -621,6 +1167,9 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 		hurry = hurry && _run != _walk && _behaviours.All( x => x.AllowsRun );
 		var clip = hurry ? Translate( "ACT_RUN", _run ) : Translate( "ACT_WALK", _walk );
 		var ground = GroundSpeed( clip );
+		// A 9-way grid fits any pace up to its full stride; the creature keeps its own.
+		if ( ScalesStride( clip ) )
+			return Math.Min( ground, hurry ? MoveSpeed * 1.6f : MoveSpeed );
 		return ground > 1 ? ground : hurry ? MoveSpeed * 1.6f : MoveSpeed;
 	}
 
@@ -646,14 +1195,27 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 		var end = Npcs.CapturePoint( target );
 		var range = _rangedStrike ? AttackRange : Math.Min( AttackRange, MeleeRange );
 		if ( start.Distance( end ) > range + 40 )
+		{
+			StruckAt( target, false );
 			return;
+		}
 
 		var tr = Scene.Trace.Ray( start, end ).IgnoreGameObjectHierarchy( GameObject ).UseHitboxes().Run();
 		presentation?.PresentShot( new( tr.EndPosition, tr.Hit, tr.Normal, tr.GameObject, tr.Surface, start ) );
 		if ( tr.Hit && tr.GameObject?.Root != target.Root )
+		{
+			StruckAt( target, false );
 			return;
+		}
 
 		Damage( target, start, tr.EndPosition, presentation?.DamageTag ?? (_rangedStrike ? "bullet" : "melee"), EventDamage( hitEvent ) );
+		StruckAt( target, true );
+	}
+
+	void StruckAt( GameObject target, bool hit )
+	{
+		foreach ( var behaviour in _behaviours )
+			behaviour.OnStrike( target, hit );
 	}
 
 	internal void Damage( GameObject target, Vector3 origin, Vector3 position, string tag, float? amount = null )
@@ -751,6 +1313,16 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 	/// <summary>A model without a collision model (the gunship) leaves no ragdoll that can fall, so it drops as a box of its bounds.</summary>
 	protected override GameObject CreateRagdoll()
 	{
+		// Dead while down: the ragdoll it lies as is the corpse.
+		if ( _knockdown.IsValid() && _knockdown.ReleaseCorpse() is { } fallen )
+			return fallen;
+
+		foreach ( var behaviour in _behaviours )
+		{
+			if ( behaviour.CreateCorpse() is { } corpse )
+				return corpse;
+		}
+
 		if ( !Renderer.IsValid() || Renderer.Model is null || Renderer.Model.Physics?.Parts.Count > 0 )
 			return base.CreateRagdoll();
 

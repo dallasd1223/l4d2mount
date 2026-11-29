@@ -321,6 +321,9 @@ void SourceDetail( inout float4 color, float4 detail, inout float3 normal, out f
 }
 
 #include "source1/lighting.hlsl"
+#if S_SOURCE_INFECTED
+	#include "source1/infected_ps.hlsl"
+#endif
 
 float3 SourceRadiosityWeights( float3 normal )
 {
@@ -414,6 +417,11 @@ float4 MainPs( PixelInput i ) : SV_Target0
 	}
 	#endif
 	baseColor.a = lerp( 1, baseColor.a, saturate( g_vSourceTextureAlphaPresence.x ) );
+	#if S_SOURCE_INFECTED
+		InfectedSurface infected = InfectedShade( baseUv,
+			SourceUv( uv, g_vSourceDetailTransformU, g_vSourceDetailTransformV, g_vSourceDetailScroll, g_vSourceDetailProxyU, g_vSourceDetailProxyV ) );
+		baseColor = float4( infected.Albedo, 1 );
+	#endif
 	bool blendTint = SourceUsesBlendTint();
 	if ( !blendTint && !S_SOURCE_WORLD_TWO_TEXTURE && !S_SOURCE_TRANSITION && g_flSourceSeamlessScale == 0 )
 		baseColor.rgb *= SourceProxyVector( g_vSourceColorTint, g_vSourceColorTintProxy );
@@ -565,6 +573,10 @@ float4 MainPs( PixelInput i ) : SV_Target0
 		material.Roughness = g_flSourceEnvMap > 0 ? saturate( g_flSourceEnvRoughness ) : 1;
 		float phongMask = saturate( SourceMask( g_nSourcePhongMask, baseColor, normalTexel.a ) );
 		phongMask = lerp( phongMask, 1 - phongMask, saturate( g_flSourcePhongMaskInvert ) );
+		#if S_SOURCE_INFECTED
+			exponent = infected.PhongExponent;
+			phongMask = saturate( infected.PhongMask );
+		#endif
 		if ( g_flSourcePhong > 0.5 )
 			material.Roughness = lerp( 1, pow( 2 / (max( exponent, 0 ) + 2), 0.25 ), phongMask );
 		#if S_MODE_DEPTH
@@ -616,6 +628,9 @@ float4 MainPs( PixelInput i ) : SV_Target0
 		normalWs = material.Normal;
 		facing = saturate( dot( normalWs, view ) );
 		CombinerInput combiner = ShadingModelStandard::MaterialToCombinerInput( material );
+		// Source's phong only lights highlights from light sources; it never reflects the surroundings. Environment
+		// reflections keep the surface's own reflectance, so $phongboost and $phongtint don't mirror the sky.
+		CombinerInput environmentCombiner = combiner;
 		if ( g_flSourcePhong > 0.5 )
 		{
 			float3 tint = 1;
@@ -638,7 +653,7 @@ float4 MainPs( PixelInput i ) : SV_Target0
 				if ( g_nSourcePropLighting != 0 )
 				{
 					#if !S_SOURCE_PROP_LIGHTING
-						CalculateIndirectLighting( lighting, combiner );
+						CalculateIndirectLighting( lighting, environmentCombiner );
 					#endif
 					SourceBakedDynamicLighting( lighting, combiner );
 					#if S_SOURCE_PROP_LIGHTING && !S_TRANSLUCENT
@@ -654,7 +669,7 @@ float4 MainPs( PixelInput i ) : SV_Target0
 				else
 				{
 					ComputeDirectLighting( lighting, combiner );
-					CalculateIndirectLighting( lighting, combiner );
+					CalculateIndirectLighting( lighting, environmentCombiner );
 				}
 			#endif
 			if ( g_nSourcePropLighting == 2 )
@@ -741,6 +756,11 @@ float4 MainPs( PixelInput i ) : SV_Target0
 				+ lighting.vIndirectDiffuse * (g_nSourcePropLighting != 0 ? material.Albedo : combiner.vDiffuseColor)
 			#endif
 			+ lighting.vSpecular + lighting.vIndirectSpecular + combiner.vEmissive;
+		#if S_SOURCE_INFECTED
+			// Eyes retroreflect: they glow back toward the viewer in proportion to the light reaching them.
+			result += 2 * dot( lighting.vDiffuse + lighting.vIndirectDiffuse, float3( 1, 1, 1 ) / 3 )
+				* g_vSourceInfectedEyeGlowColor * infected.GlowMask * pow( facing, 30 );
+		#endif
 		float4 output = float4( max( result, float3( 0, 0, 0 ) ), opacity );
 		if ( DepthNormals::WantsDepthNormals() )
 			return DepthNormals::Output( normalWs, material.Roughness, opacity );

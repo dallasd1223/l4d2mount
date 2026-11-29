@@ -36,6 +36,8 @@ sealed record WeaponClips
 	public string ReloadInsert { get; init; }
 	public string ReloadEnd { get; init; }
 	public string Pump { get; init; }
+	/// <summary>ACT_VM_MELEE: a bash with the weapon in hand, such as Left 4 Dead's shove.</summary>
+	public string Melee { get; init; }
 	public string ThrowWindup { get; init; }
 	/// <summary>An ACT_VM_DRYFIRE that fires, Counter-Strike's last round, rather than an empty click.</summary>
 	public string LastShot { get; init; }
@@ -65,8 +67,21 @@ sealed record WeaponClips
 	{
 		var lookup = ModelSequences.Of( model );
 		var sequences = lookup.All;
-		string Find( string activity, string fallback ) => (suffix is null ? null : lookup.FindActivity( activity + suffix ))
-			?? lookup.FindActivity( activity, fallback );
+		var mount = Sandbox.Mounting.Directory.Get( MountContent.Of( model ) ) as SourceGameMount;
+		var layered = mount?.LayersViewModelDeltas == true;
+		string Lookup( string activity )
+		{
+			activity = mount?.ViewModelActivity( activity, lookup ) ?? activity;
+			if ( !layered ) return lookup.FindActivity( activity );
+			// Left 4 Dead tags some *_layer deltas with the activity their absolute twin lacks, such as the pistol's fire_last_layer.
+			// Some clips carry no activity of their own, only their layer twin does (the military sniper's fire and melee).
+			var found = lookup.FindLayeredActivity( activity ) ?? lookup.FindLayeredActivity( activity + "_LAYER" );
+			return found is not null && found.EndsWith( "_layer", StringComparison.OrdinalIgnoreCase )
+				&& lookup.Get( found[..^"_layer".Length] ) is { Delta: false } absolute && model.AnimationClips().ContainsKey( absolute.Name )
+				? absolute.Name : found;
+		}
+		string Find( string activity, string fallback ) => (suffix is null ? null : Lookup( activity + suffix ))
+			?? Lookup( activity ) ?? fallback;
 		SourceModelSequenceData.Event[] Muzzles( string clip ) => sequences.FirstOrDefault( s => s.Name == clip )?.Events.Where( AnimEvents.IsMuzzleFlash ).ToArray() ?? [];
 		string MuzzleOf( string clip ) => Muzzles( clip ).Select( e => $"{e.Id} {e.Options}" ).FirstOrDefault();
 		var incremental = names.IsIncremental || Find( "ACT_SHOTGUN_RELOAD_START", null ) is not null;
@@ -132,6 +147,7 @@ sealed record WeaponClips
 			ReloadInsert = incremental ? Find( "ACT_VM_RELOAD", names.ReloadInsert ) : names.ReloadInsert,
 			ReloadEnd = Find( "ACT_SHOTGUN_RELOAD_FINISH", names.ReloadEnd ),
 			Pump = Find( "ACT_SHOTGUN_PUMP", names.Pump ),
+			Melee = Find( "ACT_VM_MELEE", null ),
 			ThrowWindup = windup?.Name,
 			Incremental = incremental,
 			Throws = throws,

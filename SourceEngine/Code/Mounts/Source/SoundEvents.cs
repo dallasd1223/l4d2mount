@@ -4,7 +4,7 @@ namespace Source1;
 
 public abstract partial class SourceGameMount
 {
-	internal bool IsFemaleActor( string model )
+	internal virtual bool IsFemaleActor( string model )
 	{
 		if ( string.IsNullOrEmpty( model ) ) return false;
 		var name = Path.GetFileNameWithoutExtension( model );

@@ -344,11 +344,14 @@ public abstract class Weapon : BaseCombatWeapon
 		PostWeaponEvent( WeaponEvents.Attack );
 	}
 
-	internal void MeleeHit( SceneTraceResult trace, float damage, float force, string sound )
+	internal void MeleeHit( SceneTraceResult trace, float damage, float force, string sound, IEnumerable<string> tags = null )
 	{
 		trace.Direction = AimRay.Forward;
 		MeleeImpactEffects( new ShotEffect( trace.HitPosition, true, trace.Normal, trace.GameObject, ImpactSurface( trace ), AimRay.Position ), sound );
-		ShootBullet( trace, damage, force, [DamageTags.Melee], hitboxTags: false );
+		var damageTags = new TagSet();
+		damageTags.Add( DamageTags.Melee );
+		foreach ( var tag in tags ?? [] ) damageTags.Add( tag );
+		ShootBullet( trace, damage, force, damageTags, hitboxTags: false );
 	}
 
 	[Rpc.Broadcast( NetFlags.OwnerOnly )]

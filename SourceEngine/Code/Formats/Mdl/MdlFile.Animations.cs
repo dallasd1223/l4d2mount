@@ -85,6 +85,23 @@ internal sealed partial class MdlFile
 	internal static bool IsDataError( Exception e ) => e is IOException or InvalidDataException or NotSupportedException
 		or ArgumentException or IndexOutOfRangeException or ArithmeticException;
 
+	/// <summary>The models this one includes ($includemodel), such as a shared animation model, in their order; invalid paths are left out.</summary>
+	internal string[] ReadIncludeModels( Stream stream )
+	{
+		var data = ReadFile( stream );
+		var includes = new List<string>();
+		for ( var i = 0; i < _header.NumIncludeModels; i++ )
+		{
+			// mstudiomodelgroup_t: label offset, name offset
+			var entry = checked((int)(_header.IncludeModelOffset + i * 8L));
+			if ( entry < 0 || entry > data.Length - 8 ) break;
+			var include = ReadRelativeString( data, entry, BinaryPrimitives.ReadInt32LittleEndian( data.AsSpan( entry + 4, 4 ) ) ).Replace( '\\', '/' );
+			if ( include.StartsWith( "models/", StringComparison.OrdinalIgnoreCase ) && !include.Contains( ':' ) && !include.Split( '/' ).Contains( ".." ) )
+				includes.Add( include );
+		}
+		return includes.ToArray();
+	}
+
 	private static string ReadRelativeString( byte[] data, long start, int offset )
 		=> offset == 0 ? string.Empty : ReadString( data, start + offset );
 

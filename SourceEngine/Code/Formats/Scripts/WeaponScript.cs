@@ -84,6 +84,7 @@ internal static class WeaponScript
 			if ( !sound.IsBlock && !string.IsNullOrWhiteSpace( sound.Value ) )
 				data.Sounds.TryAdd( sound.Name.ToLowerInvariant(), sound.Value );
 		}
+		mount?.ReadWeaponScript( data, root, p );
 		return data;
 	}
 
