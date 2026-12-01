@@ -41,6 +41,9 @@ internal sealed partial class TextureLoader( string filename, int? frame = 0 ) :
 		if ( isCube && width != height )
 			throw new InvalidDataException( $"VTF cubemap faces must be square: {filename}" );
 
+		if ( frameCount == 1 && !isCube && Overflows( sheet ) && RepackSheet( vtf, filename, frame, sheet, linear ) is { } repacked )
+			return repacked;
+
 		var (format, data, mipCount) = ReadTextureData( vtf, frame, linear );
 		if ( format == ImageFormat.None )
 		{
@@ -76,7 +79,13 @@ internal sealed partial class TextureLoader( string filename, int? frame = 0 ) :
 		var builder = new Texture2DBuilder().WithName( filename );
 		foreach ( var sequence in sheet?.Sequences ?? [] )
 		{
-			builder = builder.AddSequence( sequence.Frames.Select( frame => new Rect( frame.Min, frame.Max - frame.Min ) ).ToArray(), sequence.FrameRate, sequence.Loop );
+			// The engine wants frames within the atlas; Left 4 Dead 2's fire and smoke sheets reach a little past its edge.
+			builder = builder.AddSequence( sequence.Frames.Select( frame =>
+			{
+				var min = Vector2.Min( Vector2.Max( frame.Min, Vector2.Zero ), new Vector2( 0.999f ) );
+				var max = Vector2.Max( Vector2.Min( frame.Max, Vector2.One ), min + 0.001f );
+				return new Rect( min, max - min );
+			} ).ToArray(), sequence.FrameRate, sequence.Loop );
 		}
 
 		return builder

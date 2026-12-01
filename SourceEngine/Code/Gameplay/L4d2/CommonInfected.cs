@@ -51,7 +51,6 @@ public sealed class CommonInfected : CreatureBehaviour, INpcPart, Component.INet
 	const float GameHeadBonus = 2;
 
 	/// <summary>Moving faster than this, it dies with a running death.</summary>
-	const float RunningDeathSpeed = 100;
 	const float CorpseLifetime = 30;
 
 	public enum Postures { Random, Standing, Sitting, Lying }
@@ -74,7 +73,7 @@ public sealed class CommonInfected : CreatureBehaviour, INpcPart, Component.INet
 	/// <summary>The longest a standing infected's start at a threat may take, in seconds.</summary>
 	const float MaxReaction = 2.5f;
 
-	string _idle, _alert, _walk, _run, _sit, _lie, _riseFromSit, _riseFromLie;
+	string _idle, _alert, _walk, _run, _sit, _lie, _riseFromSit, _riseFromLie, _runOnFire, _standOnFire;
 	// A standing infected's start when it notices someone, by where they are: ahead, left, right, behind; and a startle.
 	string[] _reactAhead = [], _reactLeft = [], _reactRight = [], _reactBehind = [], _startles = [];
 	bool _roused;
@@ -86,6 +85,8 @@ public sealed class CommonInfected : CreatureBehaviour, INpcPart, Component.INet
 	// Stumbles from a shove by which way it is pushed (ACT_TERROR_SHOVED_*): standing, into a wall behind, or from sitting.
 	readonly Dictionary<string, string[]> _shoves = new( StringComparer.OrdinalIgnoreCase );
 	string[] _flinches = [];
+	// Stumbling on mid-run (ACT_TERROR_RUN_STUMBLE): how a running infected takes a part shot off.
+	string[] _runStumbles = [];
 	string[] _all = [];
 	bool _chosen;
 	// Its voice: each infected speaks for itself, as a horde does, rather than taking turns as a squad.
@@ -106,6 +107,13 @@ public sealed class CommonInfected : CreatureBehaviour, INpcPart, Component.INet
 	TimeSince _lastFlinch = 10;
 	string _deathClip;
 	Vector3 _fallVelocity;
+	// The killing blow, knocking the part it hit as the body falls, and how hard per point of damage.
+	DamageInfo? _killingBlow;
+	float _impactForce;
+	// A shotgun blast arrives as many pellets at once: what one attacker did in the same instant counts as one blow.
+	float _volleyAt = -1;
+	GameObject _volleyBy;
+	float _volleyDamage;
 
 	InfectedVariant Variant => GetComponent<InfectedVariant>();
 
@@ -141,6 +149,7 @@ public sealed class CommonInfected : CreatureBehaviour, INpcPart, Component.INet
 	protected override void OnConfigure( Model model, ModelSequences sequences )
 	{
 		_flinches = Of( "ACT_TERROR_FLINCH", delta: true );
+		_runStumbles = Of( "ACT_TERROR_RUN_STUMBLE" );
 
 		// The same infected picks the same sequences on every client.
 		var random = new Random( GameObject.Id.GetHashCode() );
@@ -151,6 +160,8 @@ public sealed class CommonInfected : CreatureBehaviour, INpcPart, Component.INet
 		// Most wander with a walk; some shamble.
 		_walk = random.Next( 4 ) == 0 ? Pick( Of( "ACT_TERROR_SHAMBLE" ), Of( "ACT_TERROR_WALK_NEUTRAL" ) ) : Pick( Of( "ACT_TERROR_WALK_NEUTRAL" ), Of( "ACT_TERROR_SHAMBLE" ) );
 		_run = Pick( Of( "ACT_TERROR_RUN_INTENSE" ) );
+		_runOnFire = Pick( Of( "ACT_TERROR_RUN_ON_FIRE" ) );
+		_standOnFire = Pick( Of( "ACT_TERROR_STANDING_ON_FIRE" ) );
 		// The swings on the run: upper-body sequences that the creature layers over its legs.
 		_melees = Of( "ACT_TERROR_ATTACK" );
 		// Waiting on the ground, and getting up when roused.
@@ -176,7 +187,8 @@ public sealed class CommonInfected : CreatureBehaviour, INpcPart, Component.INet
 		_reactRight = OneShots( "ACT_TERROR_IDLE_ALERT_RIGHT" );
 		_reactBehind = OneShots( "ACT_TERROR_IDLE_ALERT_BEHIND" );
 		_startles = OneShots( "ACT_TERROR_STARTLE" );
-		_all = [_idle, _alert, _walk, _run, _sit, _lie];
+		// Every clip it loops, the fire ones too: one the animator wasn't given leaves the body in its bind pose, on its side.
+		_all = [_idle, _alert, _walk, _run, _sit, _lie, _runOnFire, _standOnFire];
 		_shoves.Clear();
 		foreach ( var way in ShoveWays )
 			foreach ( var variant in new[] { "", "_INTO_WALL", "_FROM_SIT" } )
@@ -207,9 +219,10 @@ public sealed class CommonInfected : CreatureBehaviour, INpcPart, Component.INet
 
 	public override string TranslateActivity( string activity ) => activity switch
 	{
-		"ACT_IDLE" => PostureIdle ?? (Alerted ? _alert : _idle),
-		"ACT_WALK" => _walk,
-		"ACT_RUN" => _run,
+		// Alight, it flails as it stands and runs.
+		"ACT_IDLE" => PostureIdle ?? (IsBurning && _standOnFire is not null ? _standOnFire : Alerted ? _alert : _idle),
+		"ACT_WALK" => IsBurning && _runOnFire is not null ? _runOnFire : _walk,
+		"ACT_RUN" => IsBurning && _runOnFire is not null ? _runOnFire : _run,
 		"ACT_MELEE_ATTACK1" => _melees.Length > 0 ? Game.Random.FromArray( _melees ) : null,
 		_ => null
 	};
@@ -380,6 +393,7 @@ public sealed class CommonInfected : CreatureBehaviour, INpcPart, Component.INet
 		var colours = ragdoll.AddComponent<InfectedVariant>();
 		colours.Renderer = renderer;
 		colours.Variant = Variant?.Variant ?? default;
+		Wounds?.CarryTo( ragdoll, renderer );
 	}
 
 	/// <summary>The ways a shove can push it, in its own frame, as its ACT_TERROR_SHOVED_* activities name them.</summary>
@@ -407,11 +421,20 @@ public sealed class CommonInfected : CreatureBehaviour, INpcPart, Component.INet
 			return;
 		}
 
+		Stagger( shove.Direction );
+	}
+
+	/// <summary>
+	/// Host: it stumbles the way <paramref name="direction"/> pushes it, as from a shove (ACT_TERROR_SHOVED_*): ending against a
+	/// wall it hits, or up off the ground from sitting. Returns whether it had a stumble to play.
+	/// </summary>
+	bool Stagger( Vector3 direction )
+	{
 		// The push in the body's frame: x ahead, y to the left.
-		var local = WorldRotation.Inverse * shove.Direction;
+		var local = WorldRotation.Inverse * direction;
 		var way = MathF.Abs( local.y ) > MathF.Abs( local.x ) ? local.y > 0 ? "LEFTWARD" : "RIGHTWARD" : local.x > 0 ? "FORWARD" : "BACKWARD";
 		var start = WorldPosition + Vector3.Up * 36;
-		var wall = Scene.Trace.Ray( start, start + shove.Direction * ShoveWallDistance ).IgnoreGameObjectHierarchy( GameObject )
+		var wall = Scene.Trace.Ray( start, start + direction * ShoveWallDistance ).IgnoreGameObjectHierarchy( GameObject )
 			.WithoutTags( "trigger", "player", "npc", "ragdoll", "debris" ).Run().Hit;
 		var variants = Posture == Postures.Sitting
 			? new[] { way + "_FROM_SIT", "BACKWARD_FROM_SIT", way }
@@ -422,9 +445,35 @@ public sealed class CommonInfected : CreatureBehaviour, INpcPart, Component.INet
 		// A shove rouses it without the start it gives when it notices someone.
 		_roused = true;
 		Posture = Postures.Standing;
-		if ( clips is { Length: > 0 } )
-			Perform( Game.Random.FromArray( clips ) );
+		if ( clips is not { Length: > 0 } )
+			return false;
+		Perform( Game.Random.FromArray( clips ) );
+		return true;
 	}
+
+	/// <summary>Faster than this, a part shot off trips it mid-run rather than knocking it back.</summary>
+	const float StumbleRunSpeed = 120;
+
+	/// <summary>
+	/// Host: a part of it was shot or cut off and it lives (an arm; a leg or head kills). It reels: a running infected stumbles
+	/// on (ACT_TERROR_RUN_STUMBLE), anything else is knocked back along the blow as by a shove, and it cries out whatever its
+	/// last cry. Approximation: Left 4 Dead 2 has no animation made for this; these are its own stumbles.
+	/// </summary>
+	void ReelFrom( in DamageInfo info )
+	{
+		_lastPain = 0;
+		Speak( "Zombie.Shot" );
+		if ( Posture != Postures.Standing ) return;
+		var direction = (info.Position - info.Origin).WithZ( 0 ).Normal;
+		var speed = Npc?.Animation?.MoveVelocity.WithZ( 0 ).Length ?? 0;
+		if ( speed > StumbleRunSpeed && _runStumbles.Length > 0 )
+			Perform( Game.Random.FromArray( _runStumbles ) );
+		else if ( direction.Length > 0 )
+			Stagger( direction );
+	}
+
+	/// <summary>The infected's own faction, at odds with every other (<see cref="CreatureNpc.OwnFaction"/>).</summary>
+	public const string Faction = "infected";
 
 	bool _raisedAlarm;
 
@@ -441,6 +490,52 @@ public sealed class CommonInfected : CreatureBehaviour, INpcPart, Component.INet
 		var standing = Posture == Postures.Standing;
 		Rouse( point, () => LookAbout( point ) );
 		_searching = standing && Performance is not null;
+	}
+
+	/// <summary>
+	/// Host: who it goes for, the greatest disturbance first. A beeping pipe bomb in reach draws it over everything, the survivors
+	/// and the biled included. Then bile within z_notice_it_range: whichever is nearer of anyone biled (its own kind or a survivor),
+	/// whom it attacks, and a bile splash, where it goes. Only then whoever it sees.
+	/// </summary>
+	public override GameObject ChooseTarget( GameObject seen )
+	{
+		if ( Npc is not { } npc )
+			return seen;
+		if ( InfectedLure.Nearest( Scene, WorldPosition, InfectedLure.Kinds.PipeBomb ) is { } bomb )
+			return GoTo( npc, bomb.WorldPosition );
+
+		var it = Biled.Nearest( Scene, WorldPosition, Biled.NoticeRange, GameObject );
+		var splash = InfectedLure.Nearest( Scene, WorldPosition, InfectedLure.Kinds.Bile );
+		// At the splash already, it turns on whoever is biled there.
+		if ( splash.IsValid() && splash.WorldPosition.Distance( WorldPosition ) <= VomitJar.SplashRadius )
+			splash = null;
+		if ( splash.IsValid() && (!it.IsValid() || splash.WorldPosition.DistanceSquared( WorldPosition ) < it.WorldPosition.DistanceSquared( WorldPosition )) )
+			return GoTo( npc, splash.WorldPosition );
+		if ( it.IsValid() )
+		{
+			RouseFor( it.WorldPosition );
+			return it;
+		}
+		// The infected never turn on their own kind otherwise, even one that clawed it by mistake.
+		if ( seen.IsValid() && seen.GetComponent<CommonInfected>() is not null )
+			return null;
+		return seen;
+	}
+
+	/// <summary>Drawn to a point rather than at anyone: it heads there, ignoring the survivors.</summary>
+	GameObject GoTo( CreatureNpc npc, Vector3 point )
+	{
+		RouseFor( point );
+		npc.GoTo( point );
+		return null;
+	}
+
+	/// <summary>Drawn by something it didn't see: one still unaware starts, cries out and gets up, then goes at once.</summary>
+	void RouseFor( Vector3 point )
+	{
+		if ( _roused ) return;
+		Speak( Game.Random.FromArray( StartleLines ) );
+		Rouse( point );
 	}
 
 	/// <summary>Host, z_alert_range: the other infected within reach that are still unaware go to where it found someone.</summary>
@@ -471,6 +566,15 @@ public sealed class CommonInfected : CreatureBehaviour, INpcPart, Component.INet
 		_voice = Sounds.Sound( name, MountContent.Of( Npc?.Renderer?.Model ), IsFemale ) is { } sound ? Sound.Play( sound, Head ) : null;
 	}
 
+	/// <summary>Host: cuts off whatever it was saying.</summary>
+	[Rpc.Broadcast( NetFlags.HostOnly )]
+	void Silence()
+	{
+		if ( _voice.IsValid() )
+			_voice.Stop();
+		_voice = null;
+	}
+
 	/// <summary>Host: a sound that does not take the voice, such as a claw or a bullet strike, where it happened.</summary>
 	[Rpc.Broadcast( NetFlags.HostOnly )]
 	void Play( string name, Vector3 position )
@@ -496,13 +600,35 @@ public sealed class CommonInfected : CreatureBehaviour, INpcPart, Component.INet
 			_voice.Position = Head;
 	}
 
+	/// <summary>Whether it is alight (<see cref="L4d2.Burning"/>).</summary>
+	bool IsBurning => GameObject.Components.GetInDescendants<Burning>( true ) is not null;
+
 	void INpcPart.OnNpcDamaging( Component.IDamageable.DamageEvent damage )
 	{
-		if ( damage.DamageInfo.Tags.Contains( DamageTags.Headshot ) )
+		var info = damage.DamageInfo;
+		if ( _volleyAt != Time.Now || _volleyBy != info.Attacker )
+		{
+			_volleyAt = Time.Now;
+			_volleyBy = info.Attacker;
+			_volleyDamage = 0;
+		}
+		_volleyDamage += info.Damage;
+		// Its own kind's claws only hurt it while it is biled, for z_attack_infected_it_damage; never otherwise.
+		if ( info.Attacker?.GetComponent<CommonInfected>() is not null && info.Attacker != GameObject )
+		{
+			damage.AcceptedDamage = Biled.IsBiled( GameObject ) ? Biled.InfectedClawDamage : 0;
+			return;
+		}
+		if ( info.Tags.Contains( DamageTags.Headshot ) )
 			damage.AcceptedDamage *= HeadMultiplier / GameHeadBonus;
-		// A blow from a melee weapon fells a common infected, whatever its damage.
-		if ( damage.DamageInfo.Tags.Contains( DamageTags.Melee ) && damage.DamageInfo.Damage > 0 && Npc is { } npc )
+		// A blast, or a blow from a survivor's melee weapon, fells a common infected whatever its damage; another NPC's claws or
+		// blows only do their damage.
+		var survivorMelee = info.Tags.Contains( DamageTags.Melee ) && info.Attacker?.GetComponent<Sandbox.Npcs.BaseNpc>() is null;
+		if ( (info.Tags.Contains( DamageTags.Explosion ) || survivorMelee) && info.Damage > 0 && Npc is { } npc )
 			damage.AcceptedDamage = MathF.Max( damage.AcceptedDamage, npc.Health );
+		// Fire catches on it.
+		if ( info.Tags.Contains( "burn" ) && Networking.IsHost )
+			Burning.Ignite( GameObject, MountContent.Of( Npc?.Renderer?.Model ), info.Attacker );
 	}
 
 	void INpcPart.OnNpcHurt( Component.IDamageable.DamageEvent damage )
@@ -511,8 +637,27 @@ public sealed class CommonInfected : CreatureBehaviour, INpcPart, Component.INet
 		// Every bullet that lands smacks into the body, the killing one too.
 		if ( tags.Contains( DamageTags.Bullet ) )
 			Play( "Zombie.BulletImpact", damage.DamageInfo.Position );
+		// A shot or a blade bloodies it where it lands.
+		if ( tags.Contains( DamageTags.Bullet ) || tags.Contains( DamageTags.Melee ) )
+			Wounds?.Splatter( damage.DamageInfo );
 		if ( Npc.Health <= 0 )
 			return;
+		// A blow it lives through can still open a wound, a non-fatal one; one that takes a part off makes it reel.
+		var wound = Wounds?.Inflict( damage.DamageInfo, killing: false, Volley( damage.DamageInfo ) );
+		var flinch = _flinches.Length > 0 && (_lastFlinch >= 0.5f || wound is not null);
+		if ( flinch )
+		{
+			_lastFlinch = 0;
+			PlayGesture( Game.Random.FromArray( _flinches ) );
+		}
+		if ( wound is { Gibs.Length: > 0 } )
+		{
+			// Reeling rouses it in place of the start it gives when it notices someone; one down gets up instead.
+			if ( Posture == Postures.Standing ) _roused = true;
+			ReelFrom( damage.DamageInfo );
+			Rouse( damage.DamageInfo.Origin );
+			return;
+		}
 
 		// Catching fire draws a scream, once; any other hit a grunt.
 		if ( !_ignited && (tags.Contains( "burn" ) || tags.Contains( "fire" )) )
@@ -528,59 +673,65 @@ public sealed class CommonInfected : CreatureBehaviour, INpcPart, Component.INet
 
 		// Being hurt rouses a waiting infected, toward whoever hurt it.
 		Rouse( damage.DamageInfo.Origin );
-		if ( _flinches.Length == 0 || _lastFlinch < 0.5f )
-			return;
-		_lastFlinch = 0;
-		PlayGesture( Game.Random.FromArray( _flinches ) );
 	}
 
-	/// <summary>
-	/// The death the killing blow calls for: a blast throws the body at once; a melee weapon fells it to the side it was
-	/// struck from, a slash or a bludgeon; buckshot knocks it away from the shooter; a runner dies running; anything else
-	/// crumples where it stands.
-	/// </summary>
+	/// <summary>The death the killing blow calls for, by what it was, how hard and from where: see <see cref="InfectedDeath"/>.</summary>
 	void INpcPart.OnNpcDeath( Component.IDamageable.DeathEvent death )
 	{
 		var info = death.DamageInfo;
 		var tags = info.Tags;
-		// A shot through the head leaves it gurgling; anything else, a death scream.
-		Speak( tags.Contains( DamageTags.Headshot ) ? "Zombie.HeadlessCough" : "Zombie.Die" );
-		_deathClip = null;
-		_fallVelocity = Vector3.Zero;
-		var away = (WorldPosition - info.Origin).WithZ( 0 ).Normal;
-		if ( tags.Contains( DamageTags.Explosion ) || tags.Contains( DamageTags.Crush ) )
+		var away = (WorldPosition - info.Origin).WithZ( 0 );
+		away = away.LengthSquared > 0.01f ? away.Normal : -WorldRotation.Forward;
+		var context = new InfectedDeathContext( tags, info.Damage, _volleyAt == Time.Now && _volleyBy == info.Attacker ? _volleyDamage : info.Damage,
+			WorldRotation.Inverse * -away, away, Npc.Animation.MoveVelocity.WithZ( 0 ).Length,
+			Posture == Postures.Standing && (Performance is null || OnItsFeet( Performance )), IsBurning, RoomToFall );
+		var choice = InfectedDeath.Choose( context );
+		// The killing blow's wound: one that takes a part off or opens the body (DeathThroes none) drops it limp, and one that takes
+		// the head always does: no death sequence plays without one.
+		var wound = Wounds?.Inflict( info, killing: true, Volley( info ) );
+		if ( wound is { Fatal: true } fatal && (fatal.Gibs.Length > 0 || fatal.TakesHead || fatal.Is( "explosion" ) || fatal.Is( "chainsaw" )) && choice.Animated )
+			choice = InfectedDeathChoice.Ragdoll( (away + Vector3.Up * 0.25f) * (200 + info.Damage * 3), 200 );
+		// Without a head it makes no sound of its own, only the wound's; a shot through the head leaves it gurgling; anything else,
+		// a death scream.
+		if ( wound is { TakesHead: true } ) Silence();
+		else Speak( tags.Contains( DamageTags.Headshot ) ? "Zombie.HeadlessCough" : "Zombie.Die" );
+		_fallVelocity = choice.Fling;
+		_impactForce = choice.ImpactForce;
+		_killingBlow = info;
+		_deathClip = choice.Sequence is { } named && Clip( named ) ? named : PickDeath( choice.Activities, tags.Contains( DamageTags.Headshot ) );
+	}
+
+	/// <summary>All this blow's shot has done to it so far: a shotgun's pellets together, else the blow alone.</summary>
+	float Volley( in DamageInfo info ) => _volleyAt == Time.Now && _volleyBy == info.Attacker ? _volleyDamage : info.Damage;
+
+	/// <summary>The body's wounds (<see cref="InfectedWounds"/>).</summary>
+	InfectedWounds Wounds => GameObject.Components.Get<InfectedWounds>();
+
+	/// <summary>A performance it does standing, a start or a look about, which a death can cut into; not a get-up, a stumble or a climb.</summary>
+	bool OnItsFeet( string performance ) => performance == _alert || _reactAhead.Concat( _reactLeft ).Concat( _reactRight ).Concat( _reactBehind ).Concat( _startles ).Contains( performance );
+
+	/// <summary>Room for a death sequence to fall toward <paramref name="direction"/>: no wall at waist height, and floor where it lands.</summary>
+	bool RoomToFall( Vector3 direction )
+	{
+		var waist = WorldPosition + Vector3.Up * 36;
+		var ahead = waist + direction.WithZ( 0 ).Normal * InfectedDeath.FallRoom;
+		var trace = Scene.Trace.Ray( waist, ahead ).IgnoreGameObjectHierarchy( GameObject ).WithoutTags( "trigger", "player", "npc", "ragdoll", "projectile", "debris" );
+		if ( trace.Run().Hit ) return false;
+		var floor = trace.FromTo( ahead, ahead + Vector3.Down * 60 ).Run();
+		return floor.Hit && floor.Normal.z > 0.7f;
+	}
+
+	bool Clip( string name ) => Npc?.Renderer?.Model?.AnimationClips().ContainsKey( name ) == true;
+
+	/// <summary>A sequence of the first of the activities the model has; the headshot deaths only for a shot through the head.</summary>
+	string PickDeath( string[] activities, bool headshot )
+	{
+		foreach ( var activity in activities.Length > 0 ? activities.Append( "ACT_TERROR_DIE_FROM_STAND" ) : [] )
 		{
-			_fallVelocity = (away + Vector3.Up * 0.5f) * 300;
-			return;
+			var choices = Of( activity ).Where( x => headshot || !InfectedDeath.HeadshotSequences.Contains( x, StringComparer.OrdinalIgnoreCase ) ).ToArray();
+			if ( choices.Length > 0 ) return Game.Random.FromArray( choices );
 		}
-
-		// The death sequences start from standing; one killed on the ground, or getting up, just goes limp.
-		if ( Posture != Postures.Standing || Performance is not null )
-			return;
-
-		// Where the blow came from, in the body's frame: x ahead, y to the left.
-		var from = WorldRotation.Inverse * -away;
-		var side = MathF.Abs( from.y ) > MathF.Abs( from.x ) ? from.y > 0 ? "LEFT" : "RIGHT" : from.x >= 0 ? "FRONT" : "BACK";
-
-		string[] activities;
-		if ( tags.Contains( DamageTags.Melee ) )
-		{
-			var kind = tags.Contains( "slash" ) || tags.Contains( "sharp" ) ? "SLASH" : "BLUDGEON";
-			var fall = side == "FRONT" ? Game.Random.FromArray( new[] { "LEFT", "RIGHT" } ) : side;
-			activities = [$"ACT_{kind}_DEATH_{fall}"];
-		}
-		else if ( tags.Contains( "buckshot" ) )
-		{
-			var fall = side switch { "LEFT" => "RIGHTWARD", "RIGHT" => "LEFTWARD", _ => "BACKWARD" };
-			activities = [$"ACT_TERROR_DIE_{fall}_FROM_SHOTGUN", "ACT_TERROR_DIE_BACKWARD_FROM_SHOTGUN"];
-		}
-		else if ( Npc.Animation.MoveVelocity.WithZ( 0 ).Length > RunningDeathSpeed )
-			activities = ["ACT_TERROR_DIE_WHILE_RUNNING"];
-		else
-			activities = ["ACT_TERROR_DIE_FROM_STAND"];
-
-		var choices = activities.Append( "ACT_TERROR_DIE_FROM_STAND" ).Select( a => Of( a ) ).FirstOrDefault( x => x.Length > 0 );
-		_deathClip = choices is { Length: > 0 } ? Game.Random.FromArray( choices ) : null;
+		return null;
 	}
 
 	/// <summary>The corpse plays the chosen death, keeping this body's colours, then falls as a ragdoll.</summary>
@@ -600,6 +751,7 @@ public sealed class CommonInfected : CreatureBehaviour, INpcPart, Component.INet
 		var colours = corpse.AddComponent<InfectedVariant>();
 		colours.Renderer = renderer;
 		colours.Variant = Variant?.Variant ?? default;
+		Wounds?.CarryTo( corpse, renderer );
 
 		var dying = corpse.AddComponent<DeathAnimation>();
 		dying.Renderer = renderer;
@@ -613,7 +765,10 @@ public sealed class CommonInfected : CreatureBehaviour, INpcPart, Component.INet
 		corpse.NetworkSpawn( true, null );
 		// Without a death to play (killed on the ground, getting up or stumbling), it falls straight from the pose it died in.
 		if ( string.IsNullOrEmpty( _deathClip ) )
-			dying.FallFrom( source );
+		{
+			if ( _killingBlow is { } blow && _impactForce > 0 ) dying.FallFrom( source, blow, _impactForce );
+			else dying.FallFrom( source );
+		}
 		return corpse;
 	}
 }

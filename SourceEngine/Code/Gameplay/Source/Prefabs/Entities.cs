@@ -23,6 +23,8 @@ public sealed record EntityDefinition( string Game, EntityKind Kind, string Name
 	public string Description { get; init; }
 	internal Action<EntityPrefab> Build { get; init; }
 	internal string ModelPath { get; init; } = PreviewModel;
+	/// <summary>The spawn menu icon shows a still of <see cref="PreviewSequence"/> baked into the model (<see cref="PosedModelLoader"/>), for models whose sequences the icon renderer can't play.</summary>
+	public bool BakePreviewPose { get; init; }
 	internal string FallbackModel { get; init; }
 	internal string[] RequiredPrefabs { get; init; } = [];
 

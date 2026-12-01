@@ -31,11 +31,21 @@ public static class Npcs
 	{
 		yield return new( "l4d2", EntityKind.Npc, "common_infected", "Common Infected", Model( "common_male_tshirt_cargos" ), "Idle_Neutral_01" )
 		{
+			// Its sequences are in the shared anim_common models, which the icon renderer can't play.
+			BakePreviewPose = true,
 			Build = p =>
 			{
 				var npc = p.Npc<CreatureNpc>();
 				// The infected's hull: 26 wide and 72 tall, as the survivors'.
 				p.Navigation( radius: 13, height: 72 );
+				// The spawn menu icon: head and shoulders of the preview pose, the face turned a little from the camera. The head bone
+				// sits at the base of the skull, here at (-0.3, -4.8, 62) in Idle_Neutral_01.
+				var head = new Vector3( -0.3f, -4.8f, 56 );
+				var eye = head + Rotation.FromYaw( -10 ).Forward * 48 + Vector3.Up * 3;
+				var thumbnail = new GameObject( p.Root, true, "Thumbnail camera" );
+				thumbnail.LocalPosition = eye;
+				thumbnail.LocalRotation = Rotation.LookAt( head - eye );
+				thumbnail.AddComponent<ThumbnailCamera>().FieldOfView = 30;
 				var senses = p.Root.GetComponent<SensesLayer>( true );
 				senses.SightRange = CommonInfected.SightRange;
 				senses.HearingRange = CommonInfected.HearRunnerRange;
@@ -59,6 +69,8 @@ public static class Npcs
 				npc.HearRunnerRange = CommonInfected.HearRunnerRange;
 				npc.PursuesLastKnown = true;
 				npc.TargetsNearest = true;
+				// Sided with no one: players and every other faction's NPCs are prey; set it to "player" or another to spare them.
+				npc.OwnFaction = CommonInfected.Faction;
 				npc.AcquireNearRange = CommonInfected.AcquireNearRange;
 				npc.AcquireFarRange = CommonInfected.AcquireFarRange;
 				npc.AcquireFarTime = CommonInfected.AcquireFarTime;
@@ -69,6 +81,10 @@ public static class Npcs
 				var infected = p.Root.AddComponent<CommonInfected>();
 				// Shoved off a ledge, it falls limp and gets up where it lands.
 				p.Root.AddComponent<Knockdown>().Renderer = p.Renderer;
+				// Gore: wounds cut into the body, parts thrown off; see InfectedWounds.
+				var wounds = p.Root.AddComponent<InfectedWounds>();
+				wounds.Body = p.Renderer;
+				wounds.MountName = "l4d2";
 				infected.ModelChoices = [.. CommonModels.Select( Model )];
 				p.Box( 26, 72 );
 			}

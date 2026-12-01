@@ -110,6 +110,111 @@ public static class Weapons
 		.. Melee( "knife", "Knife", null, "models/w_models/weapons/w_knife_t.mdl", "models/v_models/v_knife_t.mdl", WeaponHolds.Knife ),
 	];
 
+	/// <summary>
+	/// weapon_grenade_launcher: one grenade in the breech and a reserve of ammo_grenadelauncher_max. Its damage, radius and launch
+	/// come from the game's grenadelauncher_* settings; see <see cref="TerrorLauncher"/> and <see cref="LauncherGrenade"/>.
+	/// </summary>
+	[Entities.Definitions]
+	public static IEnumerable<EntityDefinition> GrenadeLauncher() =>
+		EntityPrefab.WeaponSet<TerrorLauncher>( "l4d2", "grenade_launcher", "Grenade Launcher", "models/w_models/weapons/w_grenade_launcher.mdl", "models/v_models/v_grenade_launcher.mdl", w =>
+		{
+			w.DisplayName = "L4D2 Grenade Launcher";
+			w.HoldType = WeaponHolds.Rifle;
+			w.PreferredSlot = 0;
+			w.Kind = Projectile.Kinds.L4d2LauncherGrenade;
+			w.ProjectileModel = "models/w_models/weapons/w_HE_grenade.mdl";
+			w.ProjectileDamage = LauncherGrenade.BlastDamage;
+			w.ExplosionRadius = LauncherGrenade.KillRadius;
+			// An empty launcher reloads itself once the shot's CycleTime (0.5) has passed.
+			w.AutoReloadDelay = 0.5f;
+			w.PrimaryAutomatic = false;
+			w.CanCancelReload = false;
+			w.UsableByNpcs = false;
+			// Attack2 shoves; held, it keeps shoving.
+			w.SecondaryAutomatic = true;
+			w.SecondaryDelay = 0;
+			w.PunchResponse = Weapon.PunchResponses.AddImpulse;
+			w.PunchPitch = w.PunchYaw = w.PunchRoll = new( 0, 0 );
+			w.RecoilPitch = w.RecoilYaw = new( 0, 0 );
+		}, v =>
+		{
+			// cl_viewmodelfovsurvivor.
+			v.FieldOfView = 51;
+		} );
+
+	/// <summary>
+	/// The thrown items, named for their scripts. One is carried; the script's damage is the pipe bomb's blast. See
+	/// <see cref="TerrorThrowable"/> and the projectiles: <see cref="PipeBomb"/>, <see cref="Molotov"/> and <see cref="VomitJar"/>.
+	/// </summary>
+	[Entities.Definitions]
+	public static IEnumerable<EntityDefinition> Throwables() =>
+	[
+		// The fuse lights as the pin is pulled.
+		.. Throwable( "pipe_bomb", "Pipe Bomb", "w_eq_pipebomb", "v_pipebomb", Projectile.Kinds.PipeBomb, w =>
+		{
+			w.HeldEffect = "weapon_pipebomb_fuse_fp";
+			w.WorldHeldEffect = "weapon_pipebomb_fuse";
+			w.EffectAttachment = "fuse";
+		} ),
+		// The rag burns as long as the bottle is out.
+		.. Throwable( "molotov", "Molotov", "w_eq_molotov", "v_molotov", Projectile.Kinds.Molotov, w =>
+		{
+			w.HeldEffect = "weapon_molotov_fp";
+			w.WorldHeldEffect = "weapon_molotov_held";
+			w.EffectAttachment = "Wick";
+			w.LitWhenDrawn = true;
+		} ),
+		.. Throwable( "vomitjar", "Bile Jar", "w_eq_bile_flask", "v_bile_flask", Projectile.Kinds.VomitJar ),
+	];
+
+	static IEnumerable<EntityDefinition> Throwable( string name, string title, string world, string view, Projectile.Kinds kind, Action<TerrorThrowable> configure = null ) =>
+		EntityPrefab.WeaponSet<TerrorThrowable>( "l4d2", name, title, $"models/w_models/weapons/{world}.mdl", $"models/v_models/{view}.mdl", w =>
+		{
+			w.DisplayName = $"L4D2 {title}";
+			w.HoldType = "throwable";
+			w.PreferredSlot = 3;
+			w.Kind = kind;
+			w.ProjectileModel = $"models/w_models/weapons/{world}.mdl";
+			// Counter-Strike: Source's HE grenade radius, which the pipe bomb's blast is taken to keep; see PipeBomb.
+			w.ExplosionRadius = 350;
+			w.ClipMaxSize = 1;
+			w.StartingAmmo = 1;
+			w.CanCancelReload = false;
+			w.PrimaryAutomatic = false;
+			w.PrimaryDelay = 0.8f;
+			w.SecondaryAutomatic = true;
+			w.SecondaryDelay = 0;
+			w.UsableByNpcs = false;
+			w.RecoilPitch = w.RecoilYaw = new( 0, 0 );
+			w.PunchPitch = w.PunchYaw = w.PunchRoll = new( 0, 0 );
+			configure?.Invoke( w );
+		}, v =>
+		{
+			// cl_viewmodelfovsurvivor.
+			v.FieldOfView = 51;
+		} );
+
+	/// <summary>weapon_chainsaw: a fuel-fed saw in the secondary slot, held as the scripts' pistol extension; see TerrorChainsaw.</summary>
+	[Entities.Definitions]
+	public static IEnumerable<EntityDefinition> Chainsaw() =>
+		EntityPrefab.WeaponSet<TerrorChainsaw>( "l4d2", "chainsaw", "Chainsaw", "models/weapons/melee/w_chainsaw.mdl", "models/weapons/melee/v_chainsaw.mdl", w =>
+		{
+			w.DisplayName = "L4D2 Chainsaw";
+			w.HoldType = WeaponHolds.Pistol;
+			w.PreferredSlot = 1;
+			w.PrimaryAutomatic = true;
+			w.SecondaryAutomatic = true;
+			w.SecondaryDelay = 0;
+			w.DeployTime = 0.5f;
+			w.UsableByNpcs = false;
+			w.RecoilPitch = w.RecoilYaw = new( 0, 0 );
+			w.PunchPitch = w.PunchYaw = w.PunchRoll = new( 0, 0 );
+		}, v =>
+		{
+			// cl_viewmodelfovsurvivor.
+			v.FieldOfView = 51;
+		} );
+
 	static IEnumerable<EntityDefinition> Melee( string name, string title, string model, string world = null, string view = null, string hold = null ) =>
 		EntityPrefab.WeaponSet<TerrorMelee>( "l4d2", name, title, world ?? $"models/weapons/melee/w_{model}.mdl", view ?? $"models/weapons/melee/v_{model}.mdl", w =>
 		{
@@ -144,6 +249,8 @@ public static class Weapons
 		{
 			w.HoldType = hold;
 			w.PrimaryAutomatic = true;
+			// Rifle rounds can take limbs off (z_gib_limb_distance); submachine guns can't.
+			if ( hold == WeaponHolds.Rifle ) w.AttackDamageTags = new TagSet( [DamageTags.Bullet, "rifle"] );
 			w.Npc = w.Npc with { MinRange = 65, MaxRange = 2048 };
 			configure?.Invoke( w );
 		} );
@@ -154,6 +261,8 @@ public static class Weapons
 			w.HoldType = WeaponHolds.Shotgun;
 			w.PrimaryAutomatic = true;
 			w.FiresUnderwater = false;
+			// DMG_BUCKSHOT: the infected die to it with the shotgun deaths.
+			w.AttackDamageTags = new TagSet( [DamageTags.Bullet, "buckshot"] );
 			w.Npc = w.Npc with { MaxRange = 500 };
 		} );
 
@@ -162,6 +271,8 @@ public static class Weapons
 		{
 			w.HoldType = WeaponHolds.Rifle;
 			w.PrimaryAutomatic = false;
+			// A sniper round knocks the infected it kills back.
+			w.AttackDamageTags = new TagSet( [DamageTags.Bullet, "sniper"] );
 			w.Npc = w.Npc with { MaxRange = 8192 };
 		} );
 

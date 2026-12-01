@@ -15,7 +15,9 @@ internal sealed class PrefabLoader( EntityDefinition entity ) : ResourceLoader<S
 			builder.WithMetadata( "Title", entity.Title )
 				.WithMetadata( "Description", entity.Description )
 				.WithMetadata( "Group", Host.Title )
-				.WithMetadata( "PreviewModel", entity.PreviewModel is null ? null : $"mount://{Host.Ident}/{entity.PreviewModel}.vmdl" )
+				.WithMetadata( "PreviewModel", entity.PreviewModel is null ? null : entity.BakePreviewPose && entity.PreviewSequence is { } posed
+					? PosedModelLoader.PathFor( $"mount://{Host.Ident}/{entity.PreviewModel}.vmdl", posed )
+					: $"mount://{Host.Ident}/{entity.PreviewModel}.vmdl" )
 				.WithMetadata( "PreviewSequence", entity.PreviewSequence );
 		}
 

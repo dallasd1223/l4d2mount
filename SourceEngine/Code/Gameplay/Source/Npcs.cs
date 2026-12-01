@@ -62,6 +62,17 @@ public static class Npcs
 	/// <summary>Whether this is a player: it has the engine's player controller.</summary>
 	public static bool IsPlayer( GameObject go ) => go.IsValid() && go.GetComponent<PlayerController>().IsValid();
 
+	/// <summary>
+	/// How <paramref name="self"/> takes an unaligned NPC (<see cref="CreatureNpc.OwnFaction"/>) of a faction it doesn't name: as the
+	/// other takes it, so one that would attack it is fought back and one of its own faction is a friend. Null for anyone else,
+	/// leaving the NPC's own fallback.
+	/// </summary>
+	public static Relationship? Answer( BaseNpc self, GameObject other )
+	{
+		if ( !self.IsValid() || other?.GetComponent<CreatureNpc>() is not { IsUnaligned: true } unaligned || unaligned == self ) return null;
+		return new Relationship( unaligned.GetDisposition( self.GameObject ) );
+	}
+
 	/// <summary>Where a victim is grabbed or aimed at: a player's middle, else the centre of its bounds.</summary>
 	public static Vector3 CapturePoint( GameObject victim )
 	{

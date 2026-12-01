@@ -38,6 +38,9 @@ public sealed class CombatNpc : BaseCombatNpc, Component.IDamageable.IEvents, Co
 		}
 	}
 
+	/// <summary>An NPC of a faction it hasn't named: it answers an unaligned one that is hostile to it (<see cref="Npcs.Answer"/>).</summary>
+	protected override Relationship GetFallbackRelationship( GameObject other ) => Npcs.Answer( this, other ) ?? base.GetFallbackRelationship( other );
+
 	IPressable.Tooltip? IPressable.GetTooltip( IPressable.Event e ) => Npcs.FollowTooltip( Friendly, Leader );
 
 	bool IPressable.CanPress( IPressable.Event e ) => Friendly;

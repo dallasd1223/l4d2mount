@@ -62,9 +62,10 @@ internal sealed class VtfSheet
 				var frameDuration = reader.ReadSingle();
 				var min = new Vector2( reader.ReadSingle(), reader.ReadSingle() );
 				var max = new Vector2( reader.ReadSingle(), reader.ReadSingle() );
+				// Left 4 Dead 2's fire and smoke sheets reach a little past the texture's edge; Source samples them as they are.
 				if ( !float.IsFinite( frameDuration ) || frameDuration <= 0
 					|| !float.IsFinite( min.x ) || !float.IsFinite( min.y ) || !float.IsFinite( max.x ) || !float.IsFinite( max.y )
-					|| min.x < 0 || min.y < 0 || max.x > 1 || max.y > 1 || max.x <= min.x || max.y <= min.y )
+					|| min.x < -1 || min.y < -1 || max.x > 2 || max.y > 2 || max.x <= min.x || max.y <= min.y )
 					throw new InvalidDataException( "Invalid VTF sheet frame." );
 				frames[j] = new( frameDuration, min, max );
 				// Version 1 stores four images for multi-texture shaders. Sprite

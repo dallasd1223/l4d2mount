@@ -334,6 +334,12 @@ public sealed class AnimationPlayer : IDisposable
 
 		GraphBuilder.Node BasePose( string name, bool loop )
 		{
+			// A clip left empty beside an absolute twin that carries its motion plays as the twin: Left 4 Dead 2's updated SPAS and
+			// auto shotgun keep their whole reload in reload_layer, reload_loop_layer and reload_end_layer, the clips themselves still.
+			if ( _sequences.Get( name ) is { Delta: false } && LayerTwins.TryGetValue( name, out var absoluteName )
+				&& _sequences.Get( absoluteName ) is { Delta: false } absolute && HasClip( absolute.Name )
+				&& Motionless( name ) && !Motionless( absolute.Name ) )
+				return OwnPose( absolute.Name, loop );
 			// A clip with a delta twin plays as the twin over the base: the twin is the clip less the model's idle_raw, so over
 			// the idle it is the clip as authored, with the idle's own layers (look_poses) kept. The clip itself, often masked to
 			// the bones it alone moves, would only show part of the motion. A delta clip's twin is the same motion again, and a
@@ -487,6 +493,29 @@ public sealed class AnimationPlayer : IDisposable
 
 	/// <summary>"none", then two slot keys per clip, such as reload:0 and reload:1.</summary>
 	static string[] SlotKeys( IEnumerable<string> clips ) => clips.SelectMany( x => new[] { $"{x}:0", $"{x}:1" } ).Prepend( None ).ToArray();
+	readonly Dictionary<string, bool> _motionless = new( StringComparer.OrdinalIgnoreCase );
+
+	/// <summary>Whether a clip holds every bone still from start to end: an animation compiled with no frames of its own.</summary>
+	bool Motionless( string name )
+	{
+		if ( _motionless.TryGetValue( name, out var known ) ) return known;
+		var still = true;
+		if ( _model?.AnimationClips().TryGetValue( name, out var clip ) == true && clip.FrameCount > 1 )
+		{
+			var bones = Math.Min( _model.Bones.AllBones.Count(), clip.TrackCount );
+			for ( var bone = 0; bone < bones && still; bone++ )
+			{
+				var start = clip.GetLocalTransform( 0, bone );
+				foreach ( var cycle in new[] { 0.33f, 0.66f, 0.99f } )
+				{
+					var at = clip.GetLocalTransform( cycle, bone );
+					if ( at.Position.Distance( start.Position ) > 0.01f || at.Rotation.Distance( start.Rotation ) > 0.1f ) { still = false; break; }
+				}
+			}
+		}
+		return _motionless[name] = still;
+	}
+
 	static string ClipOf( string key ) => key[..key.LastIndexOf( ':' )];
 	static int SlotOf( string key ) => key[^1] - '0';
 

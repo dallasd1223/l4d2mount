@@ -13,6 +13,7 @@ internal sealed class SourceTexture : IDisposable
 	private VtfSheet sheet;
 	private bool sheetLoaded;
 	private Texture linearSprite;
+	private readonly Dictionary<(float, float), Texture> distanceSprites = [];
 
 	internal VtfSheet Sheet
 	{
@@ -68,6 +69,19 @@ internal sealed class SourceTexture : IDisposable
 		}
 	}
 
+	/// <summary>The texture as a $distancealpha sprite, its alpha cut at the shape's edge (see TextureLoader.CreateDistanceAlpha).</summary>
+	internal Texture GetDistanceAlphaSprite( float start, float end )
+	{
+		lock ( frameLock )
+		{
+			ObjectDisposedException.ThrowIf( disposed, this );
+			if ( distanceSprites.TryGetValue( (start, end), out var known ) ) return known;
+			var texture = TextureLoader.CreateDistanceAlpha( ReadTexture( 0 ), $"{texturePath}.distance{start:0.###}_{end:0.###}", Sheet, start, end, linear: false );
+			distanceSprites[(start, end)] = texture;
+			return texture;
+		}
+	}
+
 	public Texture GetAnimationFrames()
 	{
 		ObjectDisposedException.ThrowIf( disposed, this );
@@ -113,6 +127,7 @@ internal sealed class SourceTexture : IDisposable
 			disposed = true;
 			decodedFrames.Clear();
 			linearSprite = null;
+			distanceSprites.Clear();
 		}
 	}
 }

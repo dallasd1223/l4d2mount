@@ -70,6 +70,12 @@ public abstract class CreatureBehaviour : Component, IKnockdownHandler, ILedgeHa
 	/// <summary>Host: the creature heard something at <paramref name="point"/> and is going to look, such as a gunshot.</summary>
 	public virtual void OnHeard( Vector3 point, GameObject source ) { }
 
+	/// <summary>
+	/// Host, each think: the creature's target, given whoever its senses chose (or null). A behaviour may put another in its
+	/// place, such as someone splashed with bile, or none at all and send the creature somewhere instead (<see cref="CreatureNpc.GoTo"/>).
+	/// </summary>
+	public virtual GameObject ChooseTarget( GameObject seen ) => seen;
+
 	/// <summary>Host, as the creature dies: what to leave behind instead of its plain ragdoll, or null for the ragdoll.</summary>
 	public virtual GameObject CreateCorpse() => null;
 
@@ -470,6 +476,14 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 	[Property] public bool Friendly { get; set; }
 	[Property] public bool Passive { get; set; }
 	[Property] public bool HatesCombine { get; set; } = true;
+	/// <summary>
+	/// Opt-in: a faction of its own, in place of the one Passive, Friendly and HatesCombine give it. It sides with no one: every
+	/// player and NPC of another faction is its enemy, and those of this faction (players included, as "player") its friends.
+	/// The mount's other NPCs answer it in kind (<see cref="Npcs.Answer"/>). Empty keeps the usual factions.
+	/// </summary>
+	[Property, Sync] public string OwnFaction { get; set; }
+	public bool IsUnaligned => !string.IsNullOrWhiteSpace( OwnFaction ) && !Passive;
+	bool Unaligned => IsUnaligned;
 	[Property] public bool RespondsToBugbait { get; set; }
 	[Property] public bool Aquatic { get; set; }
 	[Property] public float MoveSpeed { get; set; } = 120;
@@ -553,10 +567,14 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 	/// <summary>Passive walkers (citizens, scientists) potter about on the shared schedules instead of the creature think.</summary>
 	bool Ambient => Passive && Locomotion == Locomotions.Ground;
 
-	public override string Faction => Passive ? Factions.Citizen : Friendly ? Factions.Ally : HatesCombine ? Factions.Monster : Factions.Enemy;
+	public override string Faction => Unaligned ? OwnFaction : Passive ? Factions.Citizen : Friendly ? Factions.Ally : HatesCombine ? Factions.Monster : Factions.Enemy;
 
 	protected override void SetupRelationships()
 	{
+		// Unaligned: no faction is named; everyone falls to GetFallbackRelationship.
+		if ( Unaligned )
+			return;
+
 		if ( Passive )
 		{
 			SetRelationship( Factions.Enemy, Disposition.Fearful );
@@ -576,6 +594,17 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 		SetRelationship( Factions.Citizen, Disposition.Hostile );
 		if ( HatesCombine )
 			SetRelationship( Factions.Enemy, Disposition.Hostile );
+	}
+
+	/// <summary>
+	/// Anyone of a faction it hasn't named: unaligned, all but its own faction are hostile; otherwise it answers an unaligned NPC
+	/// that is hostile to it (<see cref="Npcs.Answer"/>).
+	/// </summary>
+	protected override Relationship GetFallbackRelationship( GameObject other )
+	{
+		if ( Unaligned && other.IsValid() && other != GameObject && (Npcs.IsPlayer( other ) || other.GetComponent<BaseNpc>().IsValid()) )
+			return new Relationship( string.Equals( Npcs.IsPlayer( other ) ? Factions.Player : other.GetComponent<BaseNpc>()?.Faction, OwnFaction, StringComparison.OrdinalIgnoreCase ) ? Disposition.Friendly : Disposition.Hostile );
+		return Npcs.Answer( this, other ) ?? base.GetFallbackRelationship( other );
 	}
 
 	protected override void OnAwake()
@@ -684,6 +713,15 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 		_sinceCommand = 0;
 		foreach ( var behaviour in _behaviours )
 			behaviour.OnHeard( point, source );
+	}
+
+	/// <summary>Host: the creature heads for <paramref name="point"/> while it has no target, as if commanded there.</summary>
+	public void GoTo( Vector3 point )
+	{
+		if ( !Networking.IsHost || Health < 1 )
+			return;
+		_command = point;
+		_sinceCommand = 0;
 	}
 
 	/// <summary>Host: a hostile's gunshot the creature can hear, from its senses' latest disturbance, or null.</summary>
@@ -989,6 +1027,9 @@ public class CreatureNpc : BaseNpc, Component.IPressable
 			_command = lastSeen;
 			_sinceCommand = 0;
 		}
+		if ( !Passive && canEngage )
+			foreach ( var behaviour in _behaviours )
+				target = behaviour.ChooseTarget( target );
 		if ( target.IsValid() && !_target.IsValid() )
 			NpcVoice.Say( this, Voice, VoiceLine.Alert, target );
 		_target = target;

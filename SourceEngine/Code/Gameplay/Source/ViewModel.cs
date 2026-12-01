@@ -135,8 +135,8 @@ public sealed class ViewModel : BaseWeaponModel
 		_missSwings = _weapon is MeleeWeapon ? Activities( "ACT_VM_MISSCENTER" ) : [];
 		_flashType = WeaponEffects.FlashType( sequences );
 		_plainClips = WeaponClips.Resolve( model, this );
-		if ( _weapon is ProjectileWeapon projectile && _plainClips.Throws )
-			_plainClips = projectile.ConfigureThrow( model, _plainClips );
+		if ( _weapon is ProjectileWeapon projectile && projectile.ConfigureThrow( model, _plainClips ) is { Throws: true } thrown )
+			_plainClips = thrown;
 		_primaryAttacks = Activities( "ACT_VM_PRIMARYATTACK" );
 		if ( _missSwings.Length > 0 && _hitSwings.Length == 0 )
 			_hitSwings = [.. _primaryAttacks, .. Activities( "ACT_VM_SECONDARYATTACK" )];
@@ -469,6 +469,8 @@ public sealed class ViewModel : BaseWeaponModel
 		if ( _configuredHands != (ReplaceHands ? Hands : null) ) UpdateHands();
 		var hands = GetComponent<ViewModelHands>();
 		if ( hands.IsValid() && !hands.Prepare() ) return;
+		// Opt-in: a weapon whose viewmodel blends its sequences by pose parameter (the L4D2 chainsaw's idle by engine_on and attack).
+		if ( !_animation.IsReady ) _animation.UseBlendGrids = _weapon is Source1.Weapon { ViewModelBlendGrids: true };
 		if ( !_animation.IsReady && !_animation.Ensure( Renderer, _choices, _pending ?? IdleClip ) ) return;
 		if ( ResetRecoilOnRelease && !Input.Down( "attack1" ) ) _burstShots = 0;
 		ResolveAttachments();
@@ -674,6 +676,10 @@ public sealed class ViewModel : BaseWeaponModel
 		_pending = null;
 		return true;
 	}
+
+	/// <summary>The clip playing now, and whether it has played through: for a weapon that runs its own sequence of clips.</summary>
+	internal string PlayingClip => _animation?.Current;
+	internal bool PlayingFinished => _animation is not { IsReady: true } || _animation.Finished;
 
 	/// <summary>A bash with the weapon in hand (ACT_VM_MELEE), interrupting a reload's clip as the shove does.</summary>
 	public void OnShove()

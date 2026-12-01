@@ -7,7 +7,8 @@ namespace Source1.L4d2;
 /// The survivors' shove: attack2 with anything in hand. A weapon starts one with <see cref="TryShove"/>, on its owner's
 /// client: the viewmodel swings its ACT_VM_MELEE, the view dips, and the host sweeps the arc in front of the shover for
 /// the length of the swing. Whatever it reaches is shoved once. An <see cref="IShoveable"/> responds in its own way (a
-/// common infected stumbles away). A player is pushed, and a loose physics object is knocked along.
+/// common infected stumbles away). A player is pushed, another game's NPC is knocked back as a person is (it has no stumble to play),
+/// and a loose physics object is knocked along.
 /// Repeated shoves tire the shover: past z_gun_swing_coop_min_penalty consecutive shoves, each waits longer, up to
 /// z_gun_swing_coop_max_penalty. Tuning is the game's z_gun_* console variable defaults.
 /// </summary>
@@ -144,6 +145,12 @@ public static class Shove
 		if ( target.Components.GetInAncestorsOrSelf<PlayerController>() is { } player )
 		{
 			if ( player.Body.IsValid() ) Push( player.Body, shove.Direction * SurvivorForce + Vector3.Up * (SurvivorForce * 0.25f) );
+			return "Weapon.HitSurvivor";
+		}
+		// Any other living NPC (another game's, with no stumble of its own) is knocked back as a person is shoved.
+		if ( target.Components.GetInAncestorsOrSelf<Sandbox.Npcs.BaseNpc>() is { Health: > 0 } npc )
+		{
+			Npcs.Knockback( npc.GameObject, shove.Direction.WithZ( 0 ).Normal * SurvivorForce + Vector3.Up * (SurvivorForce * 0.25f) );
 			return "Weapon.HitSurvivor";
 		}
 		if ( target.Components.GetInAncestorsOrSelf<Rigidbody>() is { MotionEnabled: true } body )

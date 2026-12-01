@@ -132,6 +132,20 @@ public sealed class DeathAnimation : Component, Component.IDamageable
 		if ( !_fallen ) Fall( pose );
 	}
 
+	/// <summary>
+	/// Host: as <see cref="FallFrom(SkinnedModelRenderer)"/>, the killing <paramref name="impact"/> also knocking the body part it
+	/// hit along its line, <paramref name="forcePerDamage"/> per point of damage (the default when null).
+	/// </summary>
+	public void FallFrom( SkinnedModelRenderer pose, DamageInfo impact, float? forcePerDamage = null )
+	{
+		if ( _fallen ) return;
+		_knockdown = impact;
+		_impactForce = forcePerDamage;
+		Fall( pose );
+	}
+
+	float? _impactForce;
+
 	/// <summary>Host: the body leaves the animation and falls under physics from where it is.</summary>
 	void Fall( SkinnedModelRenderer pose = null )
 	{
@@ -167,7 +181,7 @@ public sealed class DeathAnimation : Component, Component.IDamageable
 		{
 			var direction = (hit.Position - hit.Origin).Normal;
 			var struck = bodies.MinBy( body => body.WorldPosition.DistanceSquared( hit.Position ) );
-			var impulse = direction * hit.Damage * ForcePerDamage;
+			var impulse = direction * hit.Damage * (_impactForce ?? ForcePerDamage);
 			if ( struck.Mass > 0 )
 				impulse = impulse.ClampLength( MaxPushSpeed * struck.Mass );
 			struck.ApplyImpulseAt( hit.Position, impulse );

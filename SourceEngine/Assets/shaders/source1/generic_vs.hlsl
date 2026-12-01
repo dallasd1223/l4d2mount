@@ -29,6 +29,9 @@ PixelInput MainVs( VertexInput v )
 	i.flSourceAlpha = SourceAlpha();
 	i.flSourceFrame = SourceFrame();
 	i.vSourcePropLighting = v.vSourcePropLighting;
+	#if S_SOURCE_INFECTED
+		i.vSourceRestPosition = v.vPositionOs.xyz;
+	#endif
 	float3 normal = normalize( i.vNormalWs );
 	i.vSourceSeamlessWeights = normal * normal;
 	return FinalizeVertex( i );

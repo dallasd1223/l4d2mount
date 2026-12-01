@@ -20,6 +20,10 @@ static class MountedEffects
 		var effect = prefab.Clone( new CloneConfig { Parent = parent, Transform = transform ?? Transform.Zero, StartEnabled = false } );
 		effect.NetworkMode = NetworkMode.Never;
 		foreach ( var renderer in effect.GetComponentsInChildren<Renderer>( true ) ) UseViewModelLayer( renderer );
+		// Effects made on a model (a burning body) take the model they are attached to: Source's control point 1.
+		var model = parent.GetComponentInChildren<SkinnedModelRenderer>()?.GameObject ?? parent.GetComponentInParent<ModelRenderer>()?.GameObject;
+		foreach ( var emitter in effect.GetComponentsInChildren<ParticleModelEmitter>( true ) )
+			emitter.Target ??= model;
 		effect.Enabled = true;
 		return effect;
 	}
@@ -32,6 +36,17 @@ static class MountedEffects
 		effect.NetworkMode = NetworkMode.Never;
 		effect.Enabled = true;
 		return effect;
+	}
+
+	/// <summary>
+	/// Sets one of a spawned effect's control points, as the game sets them: those of its systems that take a velocity from it
+	/// (Velocity Set from Control Point) send their particles that way, such as a blood spray along the blow.
+	/// </summary>
+	public static void SetControlPoint( GameObject effect, int index, Vector3 value )
+	{
+		if ( !effect.IsValid() ) return;
+		var points = effect.Components.Get<SourceParticleControlPoints>() ?? effect.Components.Create<SourceParticleControlPoints>();
+		points.Set( index, value );
 	}
 
 	/// <summary>The texture behind a Source sprite material, such as sprites/redglow1.</summary>

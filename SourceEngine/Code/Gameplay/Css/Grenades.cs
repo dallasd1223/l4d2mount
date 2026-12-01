@@ -39,6 +39,11 @@ public abstract class Grenade : Projectile, Component.ICollisionListener
 
 	protected override float Lifetime => Fuse;
 	protected override float? Physical => HullSize / 2;
+	/// <summary>
+	/// Opt-in: the item flies as a free physics body that turns as its collision shape makes it (another game's thrown items, on
+	/// their models' own hulls), where Counter-Strike's box never turns and only its model is spun for show.
+	/// </summary>
+	protected virtual bool TumblesFreely => false;
 	[Sync( SyncFlags.FromHost )] float YawSpeed { get; set; }
 	[Sync( SyncFlags.FromHost )] Angles? RestAngles { get; set; }
 	/// <summary>The sound script played when the grenade bounces, such as HEGrenade.Bounce.</summary>
@@ -50,7 +55,7 @@ public abstract class Grenade : Projectile, Component.ICollisionListener
 		var body = GetComponent<Rigidbody>();
 		if ( !body.IsValid() ) return;
 		body.GravityScale = GravityScale;
-		body.Locking = new PhysicsLock { Pitch = true, Yaw = true, Roll = true };
+		if ( !TumblesFreely ) body.Locking = new PhysicsLock { Pitch = true, Yaw = true, Roll = true };
 		body.CollisionUpdateEventsEnabled = Networking.IsHost;
 	}
 
@@ -66,13 +71,17 @@ public abstract class Grenade : Projectile, Component.ICollisionListener
 	protected override void OnUpdate()
 	{
 		base.OnUpdate();
-		if ( Visual.IsValid() )
+		if ( Visual.IsValid() && !TumblesFreely )
 			Visual.LocalRotation = (RestAngles ?? new Angles( Age * 600, Age * YawSpeed, 0 )).ToRotation();
 	}
 
+	/// <summary>Host: the grenade struck something, such as a bottle that breaks on whatever it hits.</summary>
+	protected virtual void OnImpact( Collision collision ) { }
+
 	public void OnCollisionStart( Collision collision )
 	{
-		if ( Application.IsDedicatedServer || collision.Contact.Speed.Length < 50 ) return;
+		if ( Networking.IsHost ) OnImpact( collision );
+		if ( !IsValid || Application.IsDedicatedServer || collision.Contact.Speed.Length < 50 ) return;
 		if ( Sounds.Sound( BounceSound, MountName ) is { } sound ) Sound.Play( sound, WorldPosition );
 	}
 

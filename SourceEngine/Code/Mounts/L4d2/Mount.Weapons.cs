@@ -29,7 +29,12 @@ public sealed partial class Mount
 		["AMMO_TYPE_HUNTINGRIFLE"] = ("Hunting Rifle Ammo", 150),
 		["AMMO_TYPE_SNIPERRIFLE"] = ("Sniper Rifle Ammo", 180),
 		["AMMO_TYPE_GRENADELAUNCHER"] = ("Grenades", 30),
-		["AMMO_TYPE_CHAINSAW"] = ("Chainsaw Fuel", 20),
+		// The saw's fuel is its tank alone: it can't be refuelled (ammo_chainsaw_max holds no reserve a survivor can draw on).
+		["AMMO_TYPE_CHAINSAW"] = ("Chainsaw Fuel", 0),
+		// One of each thrown item is carried, in its own slot.
+		["AMMO_TYPE_PIPEBOMB"] = ("Pipe Bomb", 1),
+		["AMMO_TYPE_MOLOTOV"] = ("Molotov", 1),
+		["AMMO_TYPE_VOMITJAR"] = ("Bile Jar", 1),
 	};
 
 	/// <summary>Unlimited reserves still need an ammo type to reload from; this is its nominal capacity.</summary>

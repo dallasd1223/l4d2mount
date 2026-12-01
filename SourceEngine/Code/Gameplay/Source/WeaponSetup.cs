@@ -194,11 +194,12 @@ sealed class WeaponSetup
 		var draw = Duration( clips.Draw );
 		if ( mount is SourceGameMount { UseDrawSequenceDuration: true } && weapon.DeployTime > 0 && draw > 0 && names.DrawPlaybackRate > 0 )
 			weapon.DeployTime = draw / names.DrawPlaybackRate;
-		if ( weapon is ProjectileWeapon projectile && clips.Throws )
+		// Each projectile weapon reads its own throw from the viewmodel; most find it from the clips' throw event.
+		if ( weapon is ProjectileWeapon projectile && projectile.ConfigureThrow( model, clips ) is { Throws: true } thrown )
 		{
 			if ( projectile.Kind == Projectile.Kinds.Bugbait && clips.SecondaryFire is not null )
 				projectile.SecondaryDelay = Duration( clips.SecondaryFire );
-			projectile.ThrowClips = projectile.ConfigureThrow( model, clips );
+			projectile.ThrowClips = thrown;
 			// Thrown weapons draw a new item rather than swapping a magazine.
 			weapon.ReloadTime = draw;
 			projectile.RedrawDuration = weapon.ReloadTime;

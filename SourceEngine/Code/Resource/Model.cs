@@ -16,11 +16,54 @@ internal sealed class ModelLoader( string fullPath ) : ResourceLoader<SourceGame
 			return new SkeletonLoader();
 		}
 
+		if ( name.StartsWith( PosedModelLoader.Prefix, StringComparison.OrdinalIgnoreCase ) && name.EndsWith( ".vmdl", StringComparison.OrdinalIgnoreCase ) )
+		{
+			type = ResourceType.Model;
+			return new PosedModelLoader( fullPath, name[PosedModelLoader.Prefix.Length..^5] );
+		}
+
 		if ( !name.EndsWith( ".anim", StringComparison.OrdinalIgnoreCase ) )
 			return null;
 
 		type = ResourceType.AnimationClip;
 		return new ClipLoader( name[..^5] );
+	}
+}
+
+/// <summary>
+/// The model held in the first frame of one of its sequences, with no animation: a still for previews, such as the spawn menu
+/// icon of an NPC whose sequences come from shared animation models the icon renderer can't play. A child of the model,
+/// <c>{model}.vmdl/posed_{sequence}.vmdl</c>.
+/// </summary>
+internal sealed class PosedModelLoader( string fullPath, string sequence ) : ResourceLoader<SourceGameMount>
+{
+	public const string Prefix = "posed_";
+
+	public static string PathFor( string model, string sequence ) => $"{model}/{Prefix}{sequence}.vmdl";
+
+	protected override object Load()
+	{
+		var source = Host.ReadSourceModel( fullPath );
+		var mdl = source.Source.Mdl;
+		Transform[] pose = null;
+		if ( Host.Animations( Parent.RelativePath ) is { } animations && animations.Clips.TryGetValue( sequence, out var clip ) )
+		{
+			try
+			{
+				if ( clip.ReadFrames().Frames is { Length: > 0 } frames && !clip.Delta )
+				{
+					// Frames are parent-space, in the model's bone order, with any IK bones after its own.
+					pose = new Transform[mdl.Bones.Length];
+					for ( var i = 0; i < pose.Length; i++ )
+						pose[i] = i < frames[0].Length ? frames[0][i] : new Transform( mdl.Bones[i].Position, mdl.Bones[i].Quaternion );
+				}
+			}
+			catch ( Exception e ) when ( MdlFile.IsDataError( e ) )
+			{
+				Log.Trace( $"{Path}: {sequence} could not be read; the model keeps its own pose: {e.Message}" );
+			}
+		}
+		return new SourceModelBuilder( Host, fullPath ).BuildModel( mdl, source.Source.Vtx, source.Source.Physics, Path, pose );
 	}
 }
 

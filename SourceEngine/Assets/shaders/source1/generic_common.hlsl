@@ -37,4 +37,8 @@ struct PixelInput
 	nointerpolation float flSourceFrame : TEXCOORD16;
 	float3 vSourcePropLighting : TEXCOORD17;
 	float3 vSourceSeamlessWeights : TEXCOORD18;
+	#if S_SOURCE_INFECTED
+		// The point on the body in its rest pose, before skinning: where wounds are cut.
+		float3 vSourceRestPosition : TEXCOORD20;
+	#endif
 };

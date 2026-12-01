@@ -94,6 +94,8 @@ public abstract class Weapon : BaseCombatWeapon
 	internal virtual bool UseEmptyAttack => false;
 	internal virtual bool UseEmptyIdle => false;
 	internal virtual bool ShouldPlayIdle => true;
+	/// <summary>Opt-in: the viewmodel plays its sequences' pose-parameter blends (off for every weapon that doesn't ask).</summary>
+	internal virtual bool ViewModelBlendGrids => false;
 
 	internal static bool AttackOrReloadHeld => Input.Down( "attack1" ) || Input.Down( "attack2" ) || Input.Down( "reload" );
 

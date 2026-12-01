@@ -84,8 +84,13 @@ internal sealed class SourceParticlePrefabLoader( string sourcePath, PcfFile.Ele
 		readonly List<PcfFile.Element> colorFades = new();
 		readonly Dictionary<int, Func<float, (float Min, float Max)>> timedFields = new();
 		PcfFile.Element sphere;
+		// C_INIT_CreateOnModel: on the model at a control point, the entity the effect is attached to.
+		PcfFile.Element onModel;
 		PcfFile.Element box;
 		PcfFile.Element sequenceLifetime;
+		// C_INIT_RandomRotationSpeed, applied by C_OP_RotationBasic ("Rotation Basic").
+		PcfFile.Element rotationSpeed;
+		bool rotationBasic;
 		ParticleFloat trailLength;
 		int sequenceMin;
 		int sequenceMax;
@@ -172,15 +177,28 @@ internal sealed class SourceParticlePrefabLoader( string sourcePath, PcfFile.Ele
 					alphaMax = op.Number( "alpha_max", 255 ) / 255;
 					break;
 				case "color random":
-					if ( op.Number( "tint_perc" ) != 0 ) Skip( op, "world lighting tint" );
+				{
+					var color1 = ColorValue( op, "color1", Color.White );
+					var color2 = ColorValue( op, "color2", Color.White );
+					// tint_perc blends the colour toward the world's lighting where the particle is born, held between the tint
+					// clamps: muzzle smoke is authored brown and lit to grey. Approximation: the lighting is taken as the upper clamp
+					// (a well-lit spot), not sampled.
+					var tint = Math.Clamp( op.Number( "tint_perc" ), 0, 1 );
+					if ( tint > 0 )
+					{
+						var light = ColorValue( op, "tint clamp max", Color.White );
+						color1 = Color.Lerp( color1, light.WithAlpha( color1.a ), tint );
+						color2 = Color.Lerp( color2, light.WithAlpha( color2.a ), tint );
+					}
 					effect.Gradient = new ParticleGradient
 					{
 						Type = ParticleGradient.ValueType.Range,
 						Evaluation = ParticleGradient.EvaluationType.Particle,
-						ConstantA = ColorValue( op, "color1", Color.White ),
-						ConstantB = ColorValue( op, "color2", Color.White )
+						ConstantA = color1,
+						ConstantB = color2
 					};
 					break;
+				}
 				case "rotation random":
 					timedFields.Remove( RollField );
 					effect.InitialRoll = RandomAngle( op, "rotation" );
@@ -199,6 +217,20 @@ internal sealed class SourceParticlePrefabLoader( string sourcePath, PcfFile.Ele
 				case "lifetime from sequence":
 					sequenceLifetime = op;
 					break;
+				case "velocity random":
+					if ( ControlPointZero( op, "control_point_number" ) ) velocity.AddRandom( op );
+					break;
+				case "rotation speed random":
+					rotationSpeed = op;
+					break;
+				case "velocity set from control point":
+				{
+					var fromPoint = root.AddComponent<SourceParticleControlPointVelocity>();
+					fromPoint.ControlPoint = (int)op.Number( "control point number", 1 );
+					fromPoint.Scale = op.Number( "velocity scale", 1 );
+					if ( op.Number( "local space control point number", -1 ) >= 0 ) Skip( op, "local space control point" );
+					break;
+				}
 				case "velocity noise":
 					if ( ControlPointZero( op, "Control Point Number" ) ) velocity.AddNoise( op );
 					break;
@@ -208,6 +240,9 @@ internal sealed class SourceParticlePrefabLoader( string sourcePath, PcfFile.Ele
 					if ( op.Number( "control_point_number" ) != 0 || op.Number( "create in model" ) != 0
 						|| op.Boolean( "randomly distribute to highest supplied Control Point" ) || op.Number( "scale cp (distance/speed/local speed)", -1 ) >= 0 )
 						Skip( op, "control point or model constraints" );
+					break;
+				case "position on model random":
+					onModel = op;
 					break;
 				case "position within box random":
 					if ( ControlPointZero( op, "control point number" ) ) box = op;
@@ -360,6 +395,20 @@ internal sealed class SourceParticlePrefabLoader( string sourcePath, PcfFile.Ele
 					continue;
 				}
 
+				if ( field == AlphaField )
+				{
+					// Alpha by the time a particle is made: born at the emission's start value, the whole effect fading as the emitter ages.
+					// Approximation: by the emitter's age now, not when each particle was made (a lifetime's lag).
+					var initial = value( emissionStart );
+					SetField( field, initial.Min, initial.Max );
+					var peak = MathF.Max( 0.0001f, initial.Max );
+					var fade = root.AddComponent<SourceParticleEmissionFade>();
+					fade.Start = emissionStart;
+					fade.Duration = emissionDuration;
+					fade.Curve = SourceParticleMath.Sample( u => value( Time( u ) ).Max / peak );
+					continue;
+				}
+
 				var samples = Enumerable.Range( 0, SourceParticleMath.Samples + 1 ).Select( i => value( Time( i / (float)SourceParticleMath.Samples ) ) ).ToList();
 				SetField( field, samples.Min( s => s.Min ), samples.Max( s => s.Max ) );
 			}
@@ -375,7 +424,8 @@ internal sealed class SourceParticlePrefabLoader( string sourcePath, PcfFile.Ele
 					effect.Force = true;
 					effect.ForceDirection = Vector( op, "gravity" );
 					effect.ForceSpace = ParticleEffect.SimulationSpace.World;
-					effect.Damping = SourceParticleMath.DragToDamping( op.Number( "drag" ) );
+					var decay = SourceParticleMath.DragToDamping( op.Number( "drag" ) );
+					effect.Damping = effect.ForceDirection.LengthSquared > 0 ? SourceParticleMath.DampingUnderForce( decay ) : decay;
 					break;
 				case "cull when crossing plane":
 					if ( !ControlPointZero( op, "Control Point for point on plane" ) ) break;
@@ -396,6 +446,9 @@ internal sealed class SourceParticlePrefabLoader( string sourcePath, PcfFile.Ele
 				case "rotation spin roll":
 					spinOps.Add( op );
 					break;
+				case "rotation basic":
+					rotationBasic = true;
+					break;
 				case "oscillate scalar":
 					if ( (int)op.Number( "oscillation field", 7 ) == 4 && op.Boolean( "proportional 0/1", true ) && op.Boolean( "start/end proportional", true ) )
 						rotationOscillations.Add( op );
@@ -405,6 +458,13 @@ internal sealed class SourceParticlePrefabLoader( string sourcePath, PcfFile.Ele
 				case "color fade":
 					colorFades.Add( op );
 					break;
+				case "movement lock to bone":
+				{
+					var lockToBone = root.AddComponent<SourceParticleBoneLock>();
+					lockToBone.FadeStart = op.Number( "lifetime fade start" );
+					lockToBone.FadeEnd = op.Number( "lifetime fade end" );
+					break;
+				}
 				case "movement lock to control point":
 					if ( !ControlPointZero( op, "control_point_number" ) ) break;
 					var fadeStart = op.Number( "start_fadeout_min", 1 );
@@ -516,12 +576,22 @@ internal sealed class SourceParticlePrefabLoader( string sourcePath, PcfFile.Ele
 
 		void ApplyRotation()
 		{
-			if ( spinOps.Count == 0 && rotationOscillations.Count == 0 ) return;
+			// Each particle's own random speed, in degrees a second. Source flips its sign at random by default.
+			var (speedMin, speedMax) = (0f, 0f);
+			if ( rotationBasic && rotationSpeed is { } speed )
+			{
+				var constant = speed.Number( "rotation_speed_constant" );
+				speedMin = constant + speed.Number( "rotation_speed_random_min" );
+				speedMax = constant + speed.Number( "rotation_speed_random_max" );
+				if ( speed.Boolean( "randomly_flip_direction", true ) )
+					(speedMin, speedMax) = (-MathF.Max( MathF.Abs( speedMin ), MathF.Abs( speedMax ) ), MathF.Max( MathF.Abs( speedMin ), MathF.Abs( speedMax ) ));
+			}
+			if ( spinOps.Count == 0 && rotationOscillations.Count == 0 && speedMin == 0 && speedMax == 0 ) return;
 
 			// The random oscillation rate spans the two curves; frequency and window use their midpoints.
 			float Rate( float life, bool maximum )
 			{
-				var rate = 0f;
+				var rate = maximum ? speedMax : speedMin;
 				foreach ( var op in spinOps )
 					rate += SourceParticleMath.SpinRate( life, op.Number( "spin_rate_degrees" ), op.Number( "spin_stop_time" ), op.Number( "spin_rate_min" ) );
 
@@ -623,6 +693,11 @@ internal sealed class SourceParticlePrefabLoader( string sourcePath, PcfFile.Ele
 
 		ParticleEmitter Shape()
 		{
+			// Approximation: anywhere on the model's surface, without the hitbox choice, direction bias or inside-only rule.
+			// MountedEffects.Attach points it at the model the effect is attached to.
+			if ( onModel is not null )
+				return root.AddComponent<ParticleModelEmitter>();
+
 			if ( box is not null && sphere is null )
 			{
 				var min = Vector( box, "min" );
@@ -738,10 +813,23 @@ internal sealed class SourceParticlePrefabLoader( string sourcePath, PcfFile.Ele
 			if ( additiveSelf is not null ) additiveSelf.Alignment = alignment;
 		}
 
+		/// <summary>
+		/// A $distancealpha sprite's texture with Source's edge cut baked in: at 0.5, softened over $edgesoftnessend to
+		/// $edgesoftnessstart with $softedges, else over a few texels. Null for any other material.
+		/// </summary>
+		static Texture DistanceAlpha( VmtParameters parameters, SourceTexture texture )
+		{
+			if ( !parameters.Boolean( "$distancealpha" ) ) return null;
+			var soft = parameters.Boolean( "$softedges" );
+			var start = soft ? parameters.Float( "$edgesoftnessstart", 0.6f ) : 0.5f;
+			var end = soft ? parameters.Float( "$edgesoftnessend", 0.5f ) : 0.47f;
+			return texture.GetDistanceAlphaSprite( MathF.Max( start, end ), MathF.Min( start, end ) );
+		}
+
 		ParticleSpriteRenderer AddRenderer( VmtFile source, VmtParameters parameters, SourceTexture texture )
 		{
 			var renderer = root.AddComponent<ParticleSpriteRenderer>();
-			renderer.Sprite = Sprite.FromTexture( texture.GetFrame( 0 ) );
+			renderer.Sprite = Sprite.FromTexture( DistanceAlpha( parameters, texture ) ?? texture.GetFrame( 0 ) );
 			renderer.Sprite.EmbeddedResource = new Sandbox.Resources.EmbeddedResource { ResourceCompiler = "embed" };
 			renderer.Additive = parameters.Boolean( "$additive" ) || parameters.Integer( "$spriterendermode", 0 ) == 5;
 			renderer.Lighting = source.ShaderName.Equals( "VertexLitGeneric", StringComparison.OrdinalIgnoreCase );
@@ -834,6 +922,30 @@ internal sealed class SourceParticlePrefabLoader( string sourcePath, PcfFile.Ele
 	}
 }
 
+/// <summary>An effect's alpha following its emitter's age (Source's remap of creation time to alpha), through its tint.</summary>
+[Hide]
+public sealed class SourceParticleEmissionFade : Component
+{
+	[Property] public float Start { get; set; }
+	[Property] public float Duration { get; set; } = 1;
+	[Property] public Curve Curve { get; set; }
+	TimeSince _age;
+	ParticleEffect _effect;
+
+	protected override void OnEnabled()
+	{
+		_age = 0;
+		_effect = GetComponent<ParticleEffect>();
+	}
+
+	protected override void OnUpdate()
+	{
+		if ( _effect is null || Duration <= 0 ) return;
+		var u = System.Math.Clamp( (_age - Start) / Duration, 0, 1 );
+		_effect.Tint = _effect.Tint.WithAlpha( System.Math.Clamp( Curve.Evaluate( u ), 0, 1 ) );
+	}
+}
+
 /// <summary>Initial velocity contributions of Source initializers, split by the space they are applied in.</summary>
 internal sealed class SourceParticleVelocity
 {
@@ -860,6 +972,17 @@ internal sealed class SourceParticleVelocity
 		var max = Read( op, "speed_in_local_coordinate_system_max", Vector3.Zero );
 		// Source's y here is the right vector; the engine's local y points left.
 		AddLocal( new Vector3( min.x, -max.y, min.z ), new Vector3( max.x, -min.y, max.z ) );
+	}
+
+	/// <summary>
+	/// C_INIT_VelocityRandom: a speed in a random direction, plus a speed along the control point's forward, right and up.
+	/// Approximation: the random direction becomes a box of that speed on each axis.
+	/// </summary>
+	public void AddRandom( PcfFile.Element op )
+	{
+		AddSphere( op );
+		var speed = MathF.Max( MathF.Abs( op.Number( "random_speed_min" ) ), MathF.Abs( op.Number( "random_speed_max" ) ) );
+		if ( speed > 0 ) AddWorld( -Vector3.One * speed, Vector3.One * speed );
 	}
 
 	void AddWorld( Vector3 min, Vector3 max )
@@ -892,6 +1015,13 @@ internal static class SourceParticleMath
 		if ( drag >= 1 ) return 1000;
 		return -30 * MathF.Log( 1 - drag );
 	}
+
+	/// <summary>
+	/// The engine damps a particle under a force much harder than its damping alone: measured, a damping d decays it at about
+	/// d (2 + 2.5 d) a second where alone it decays at d (gravity 150, 0.1 to 1.5). This is the damping that decays it at
+	/// <paramref name="decay"/> under a force, so drag and gravity together reach Source's speeds, as bile drips falling off a body.
+	/// </summary>
+	public static float DampingUnderForce( float decay ) => decay <= 0 ? 0 : (MathF.Sqrt( 4 + 10 * decay ) - 2) / 5;
 
 	public static float SimpleSpline( float x ) => x * x * (3 - 2 * x);
 

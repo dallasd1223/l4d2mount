@@ -11,7 +11,7 @@ namespace Source1;
 [Alias( "Source1.SourceProjectile", "SourceProjectile" )]
 public abstract partial class Projectile : Component
 {
-	public enum Kinds { Bolt, Rocket, Grenade, ContactGrenade, EnergyBall, Bugbait, HeGrenade, Flashbang, SmokeGrenade, DodSmoke, DodFrag }
+	public enum Kinds { Bolt, Rocket, Grenade, ContactGrenade, EnergyBall, Bugbait, HeGrenade, Flashbang, SmokeGrenade, DodSmoke, DodFrag, PipeBomb, Molotov, VomitJar, L4d2LauncherGrenade }
 
 	const float ConvergeTime = 0.15f;
 	[Property] public string MountName { get; set; }
@@ -275,13 +275,28 @@ public abstract partial class Projectile : Component
 		if ( Sounds.Sound( name, mountName ) is { } sound ) Sound.Play( sound, position );
 	}
 
+	protected static void Scorch( GameObject target, Transform local, string mount, bool large ) =>
+		Decal( target, local, mount, large ? "scorch" : "smallscorch" );
+
+	/// <summary>A decal from one of the mount's decals.txt groups (Scorch, MolotovScorch), on every client.</summary>
 	[Rpc.Broadcast( NetFlags.HostOnly )]
-	protected static void Scorch( GameObject target, Transform local, string mount, bool large )
+	protected static void Decal( GameObject target, Transform local, string mount, string group )
 	{
 		if ( Application.IsDedicatedServer || !target.IsValid() ) return;
-		var group = large ? "scorch" : "smallscorch";
-		var prefab = GameObject.GetPrefab( $"mount://{mount}/decals/{mount}_{group}.prefab" );
+		var prefab = GameObject.GetPrefab( $"mount://{mount}/decals/{mount}_{group.ToLowerInvariant()}.prefab" );
 		WeaponEffects.PlaceDecal( prefab, target, local );
+	}
+
+	/// <summary>
+	/// UTIL_DecalTrace from <paramref name="position"/> into the surface behind it along <paramref name="normal"/>: the decal
+	/// group lands on whatever world or prop is there.
+	/// </summary>
+	protected void DecalAt( Vector3 position, Vector3 normal, string group, float reach = 32 )
+	{
+		var tr = Scene.Trace.Ray( position + normal * 8, position - normal * reach )
+			.WithoutTags( "trigger", "player", "npc", "ragdoll", "projectile", "debris" ).IgnoreGameObjectHierarchy( GameObject ).Run();
+		if ( tr.Hit && tr.GameObject.IsValid() )
+			Decal( tr.GameObject, WeaponEffects.DecalTransform( tr.GameObject, tr.EndPosition, tr.Normal ), MountName, group );
 	}
 
 	protected void PlayImpact( SceneTraceResult tr, string sound, bool impactEffect = true ) =>

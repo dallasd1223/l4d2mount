@@ -44,7 +44,9 @@ internal sealed partial class SourceMaterialBuilder
 		var warpEmission = warp ? Load( "$selfillummap" ) : null;
 
 		var normalEnvMask = parameters.Boolean( "$normalmapalphaenvmapmask" ) && (normal != null || skin);
-		var baseEnvMask = !normalEnvMask && parameters.Boolean( "$basealphaenvmapmask" ) && color?.HasAlpha == true;
+		// Left 4 Dead 2's weapons spell it $basemapalphaenvmapmask (after $basemapalphaphongmask), their base alpha the mask.
+		var baseEnvMask = !normalEnvMask && (parameters.Boolean( "$basealphaenvmapmask" ) || parameters.Boolean( "$basemapalphaenvmapmask" ))
+			&& color?.HasAlpha == true;
 		var envMask = !worldBlend && !skin && !normalEnvMask && !baseEnvMask ? Load( "$envmapmask", "$envmapmaskframe" ) : null;
 		var environmentPath = worldBlend ? null : parameters.String( "$envmap" );
 		var environment = !string.IsNullOrWhiteSpace( environmentPath );

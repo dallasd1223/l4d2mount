@@ -393,6 +393,9 @@ float4 g_vSourceWaterFogPlane < Attribute( "SourceWaterFogPlane" ); >;
 
 float4 MainPs( PixelInput i ) : SV_Target0
 {
+	#if S_SOURCE_INFECTED
+		float woundBlood = InfectedWound( i.vSourceRestPosition );
+	#endif
 	float2 uv = i.vTextureCoords.xy;
 	float2 baseUv = SourceUv( uv, g_vSourceBaseTransformU, g_vSourceBaseTransformV, g_vSourceBaseScroll, g_vSourceBaseProxyU, g_vSourceBaseProxyV );
 	float2 normalUv = SourceUv( uv, g_vSourceNormalTransformU, g_vSourceNormalTransformV, g_vSourceNormalScroll, g_vSourceNormalProxyU, g_vSourceNormalProxyV );
@@ -420,7 +423,7 @@ float4 MainPs( PixelInput i ) : SV_Target0
 	#if S_SOURCE_INFECTED
 		InfectedSurface infected = InfectedShade( baseUv,
 			SourceUv( uv, g_vSourceDetailTransformU, g_vSourceDetailTransformV, g_vSourceDetailScroll, g_vSourceDetailProxyU, g_vSourceDetailProxyV ) );
-		baseColor = float4( infected.Albedo, 1 );
+		baseColor = float4( lerp( infected.Albedo * InfectedSplats( i.vSourceRestPosition ), InfectedWoundBlood, woundBlood ), 1 );
 	#endif
 	bool blendTint = SourceUsesBlendTint();
 	if ( !blendTint && !S_SOURCE_WORLD_TWO_TEXTURE && !S_SOURCE_TRANSITION && g_flSourceSeamlessScale == 0 )
